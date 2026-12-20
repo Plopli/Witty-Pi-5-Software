@@ -1,0 +1,250 @@
+# Witty Pi 5 Daemon (`wp5d`) — NDJSON Unix-Socket API (`docs/API.md`)
+
+Phase 3A adds a dependency-free **Newline-Delimited JSON (NDJSON)** RPC server directly into `wp5d` over a POSIX `AF_UNIX` `SOCK_STREAM` socket, backed by `SO_PEERCRED` write-group authorization. All hardware access (`wp5ops`, `wp5lib`, `wp5dst`) stays serialized inside the single-threaded `poll()` loop of `wp5d`.
+
+---
+
+## 1. Transport, Socket Path & Limits
+
+| Setting | Default / Value | Override |
+| :--- | :--- | :--- |
+| **Socket path** | `/run/wp5d/wp5d.sock` | CLI `--socket <path>` > env `WP5D_SOCKET` |
+| **Socket type** | `AF_UNIX`, `SOCK_STREAM` | — |
+| **Socket file mode** | `0666` (all local users may connect) | — |
+| **Parent directory** | Created best-effort (`0755`) if missing | — |
+| **Framing** | One UTF-8 JSON object per line, terminated by `\n` | — |
+| **Max request line** | `65536` bytes (`64 KiB`, `WP5_PROTO_MAX_REQ_BYTES`) | Oversized line returns `EMSGSIZE` and closes client |
+| **Max response line** | `4194304` bytes (`4 MiB`, `WP5_PROTO_MAX_RESP_BYTES`) | — |
+| **Max concurrent clients** | `16` (`WP5D_MAX_CLIENTS`) | Extra clients receive `EBUSY` and are closed |
+| **Idle client timeout** | `30000` ms (`WP5D_CLIENT_IDLE_TIMEOUT_MS`) | Closed cleanly |
+| **Default RPC client timeout** | `5000` ms (`WP5RPC_DEFAULT_TIMEOUT_MS`) | `timeout_ms` argument to `wp5rpc_call()` |
+
+On clean shutdown (`SIGINT` or `SIGTERM`), `wp5d` closes all client connections, closes the listening socket, and unlinks both the socket file and `/run/wp5d.pid`.
+
+---
+
+## 2. Access Control (`SO_PEERCRED` + Write Group)
+
+Because the socket file mode is `0666`, every local user can connect and invoke **read-only** methods. **Mutating** methods are authorized per connection via kernel `SO_PEERCRED` (`uid`, `gid`, `pid`):
+
+1. **`uid == 0` (`root`)** is always allowed.
+2. Otherwise, if a write group is enabled, the peer is allowed if:
+   - Peer's primary `gid == write_gid`, **or**
+   - Peer's `uid` belongs to `write_gid` as a **supplementary group** (checked via `getpwuid_r()` + `getgrouplist()`).
+3. Otherwise the request is rejected with `EACCES` (`"Write permission denied"`).
+
+### Write-Group Resolution Precedence
+
+`wp5d` resolves the write group at startup before opening the socket (`wp5d_auth_resolve_write_group()`):
+
+1. CLI flag `--write-group <spec>` (highest priority)
+2. Environment variable `WP5D_WRITE_GROUP=<spec>`
+3. If neither is set: auto-detect Linux group `wittypi` if it exists; otherwise **root-only**
+4. Special values:
+   - `none` or `root` (case-insensitive) — disable non-root writes (root-only)
+   - Digits only (e.g., `1234`) — numeric GID (accepted directly)
+   - Any other string — resolved via `getgrnam()`. **Fails fast on startup** (`ENOENT`, non-zero exit) if the explicitly configured group name does not exist.
+
+---
+
+## 3. Envelopes & Error Codes
+
+### Request Envelope
+
+```json
+{"id":1,"method":"status.get","params":{"fresh":true}}
+```
+
+- `id` (optional): any JSON value (number, string, null); echoed verbatim in the response.
+- `method` (required): string naming one of the 21 RPC methods below.
+- `params` (optional): JSON object (or `null` / omitted, treated as `{}`).
+
+### Success Response
+
+```json
+{"id":1,"ok":true,"result":{...}}
+```
+
+### Error Response
+
+```json
+{"id":1,"ok":false,"error":{"code":"EACCES","message":"Write permission denied"}}
+```
+
+### Canonical Error Codes (`wp5proto.c`)
+
+| Code | Errno | Meaning |
+| :--- | :--- | :--- |
+| `EINVAL` | `EINVAL` | Malformed JSON, missing/invalid parameters, invalid base64, invalid filename/packet |
+| `EACCES` | `EACCES` / `EPERM` | Mutating method rejected by `SO_PEERCRED` write-group policy |
+| `ENOENT` | `ENOENT` | Unknown config key, unknown admin op, or remote file not found |
+| `EBUSY` | `EBUSY` | Too many concurrent clients (`> 16`) or cannot delete active schedule script |
+| `ENOSYS` | `ENOSYS` | Unknown RPC `method` |
+| `EMSGSIZE` | `EMSGSIZE` | Request line exceeds `64 KiB` or uploaded file exceeds firmware limit (`4000` bytes) |
+| `ETIMEDOUT` | `ETIMEDOUT` | Admin command busy wait timed out (`8000` ms) |
+| `EIO` | `EIO` | I2C error, RTC sync failure, or other device/OS I/O error |
+
+---
+
+## 4. Method Reference (21 Methods)
+
+### 4.1 Read-Only Methods (`requires_write = false`, 9 methods)
+
+| Method | `params` | `result` |
+| :--- | :--- | :--- |
+| `daemon.ping` | `{}` | `{"version":"5.4.0","pid":123,"connected":true,"model":"Witty Pi 5","fw_version":"1.8"}` (`fw_version` may be `null`) |
+| `status.get` | `{"fresh":bool}` (default `false`; returns cached 1 s snapshot unless `true`) | Full `Wp5StatusSnapshot` object (see example below) |
+| `rtc.get` | `{}` | `{"valid":bool,"rtc_time":{"year":2026,"month":12,"day":20,"hour":10,"minute":0,"second":0,"wday":0}}` |
+| `alarm.get` | `{}` | `{"startup":{"valid":bool,"day":int,"hour":int,"minute":int,"second":int},"shutdown":{...}}` |
+| `config.get` | `{}` or `{"key":"<name>"}` | Without `key`: object mapping all readable keys to values. With `key`: `{"key":"<name>","value":<int\|float>}` |
+| `dst.get` | `{}` | `{"enabled":bool,"offset_minutes":int,"fixed_date":bool,"applied":bool,"begin":{...},"end":{...}}` |
+| `schedule.list` | `{}` | `{"files":["foo.wpi",...]}` |
+| `schedule.download` | `{"filename":"foo.wpi"}` | `{"filename":"foo.wpi","bytes":int,"content_base64":"..."}` |
+| `log.download` | `{"filename":"WittyPi5.log"}` (optional; defaults to `"WittyPi5.log"`) | `{"filename":"WittyPi5.log","bytes":int,"content_base64":"..."}` |
+
+### 4.2 Mutating Methods (`requires_write = true`, 12 methods)
+
+| Method | `params` | `result` |
+| :--- | :--- | :--- |
+| `rtc.sync` | `{"direction":"to-rtc"\|"to-sys"\|"network"}` | `{"synced":true}` |
+| `alarm.set` | `{"which":"startup"\|"shutdown","day":1..31,"hour":0..23,"minute":0..59,"second":0..59}` | `{"set":true}` |
+| `alarm.clear` | `{"which":"startup"\|"shutdown"\|"both"}` | `{"cleared":true}` |
+| `config.set` | `{"key":"<name>","value":<int\|float>}` | `{"key":"<name>","value":<int\|float>}` |
+| `dst.set` | `{"preset":"cet"\|"wet"\|"eet"\|"us"}` **or** `{"offset_minutes":1..127,"fixed_date":bool,"begin":{...},"end":{...}}` | `{"enabled":true}` |
+| `dst.disable` | `{}` | `{"enabled":false}` |
+| `schedule.upload` | `{"filename":"foo.wpi","content_base64":"..."}` (ext `.wpi`/`.act`/`.skd`, `<= 4000` bytes, no `<`/`\|`/`>`/`\0`) | `{"filename":"foo.wpi","bytes":int}` |
+| `schedule.activate` | `{"filename":"foo.wpi"}` | `{"activated":"foo.wpi"}` |
+| `schedule.delete` | `{"filename":"foo.wpi"}` | `{"deleted":"foo.wpi"}` |
+| `schedule.purge` | `{}` | `{"purged":true}` |
+| `admin.exec` | `{"op":"<op_name>"}` (see table below) | `{"op":"<op_name>","admin_status":int}` |
+| `power.notify` | `{"action":"poweroff"\|"reboot"}` | `{"action":"poweroff"\|"reboot","code":2\|3}` |
+
+For `dst.set` custom rules:
+- When `fixed_date == false`: `begin`/`end` use `{"month":1..12,"week":0..5,"weekday":0..6,"hour":0..23,"minute":0..59}` (`week=0` means last week).
+- When `fixed_date == true`: `begin`/`end` use `{"month":1..12,"date":1..31,"hour":0..23,"minute":0..59}`.
+
+*(Every mutating method that affects device state invalidates `wp5d`'s cached status snapshot so the next `status.get` refreshes from hardware.)*
+
+### 4.3 Canonical Config Keys (`wp5ops.c`, 20 keys)
+
+| Key | Register | Type | Range | Gating |
+| :--- | :--- | :--- | :--- | :--- |
+| `default_state` | `I2C_CONF_DEFAULT_ON_DELAY` | int | `0..255` | — |
+| `power_cut_delay` | `I2C_CONF_POWER_CUT_DELAY` | int | `0..255` | — |
+| `pulse_interval` | `I2C_CONF_PULSE_INTERVAL` | int | `0..255` | — |
+| `led_pulse_width` | `I2C_CONF_BLINK_LED` | int | `0..255` | — |
+| `dummy_load_width` | `I2C_CONF_DUMMY_LOAD` | int | `0..255` | — |
+| `adj_vusb` | `I2C_CONF_ADJ_VUSB` | int (signed) | `-127..127` | — |
+| `adj_vin` | `I2C_CONF_ADJ_VIN` | int (signed) | `-127..127` | — |
+| `adj_vout` | `I2C_CONF_ADJ_VOUT` | int (signed) | `-127..127` | — |
+| `adj_iout` | `I2C_CONF_ADJ_IOUT` | int (signed) | `-127..127` | — |
+| `ps_priority` | `I2C_CONF_PS_PRIORITY` | int | `0..1` | — |
+| `watchdog` | `I2C_CONF_WATCHDOG` | int | `0..255` | — |
+| `log_to_file` | `I2C_CONF_LOG_TO_FILE` | int | `0..1` | — |
+| `low_voltage_threshold` | `I2C_CONF_LOW_VOLTAGE` | float | `0.0..25.0` (raw `0..250`) | Model-checked in `wp5ops.c` |
+| `recovery_voltage_threshold` | `I2C_CONF_RECOVERY_VOLTAGE` | float | `0.0..25.0` (raw `0..250`) | Model-checked in `wp5ops.c` |
+| `over_temp_action` | `I2C_CONF_OVER_TEMP_ACTION` | int | `0..2` | `0=None, 1=Startup, 2=Shutdown` |
+| `over_temp_point` | `I2C_CONF_OVER_TEMP_POINT` | int (signed) | `-30..80` | — |
+| `below_temp_action` | `I2C_CONF_BELOW_TEMP_ACTION` | int | `0..2` | `0=None, 1=Startup, 2=Shutdown` |
+| `below_temp_point` | `I2C_CONF_BELOW_TEMP_POINT` | int (signed) | `-30..80` | — |
+| `vin_hot_standby` | `I2C_CONF_VIN_HOT_STANDBY` | int | `0..1` | fw `>= 1.5`, non-Mini |
+| `voltage_confirm_count` | `I2C_CONF_VOLTAGE_CONFIRM_COUNT` | int | `0..5` | fw `>= 1.8` |
+
+### 4.4 `admin.exec` Operation Names (10 ops)
+
+`sync_conf`, `save_log`, `reset_conf`, `reset_rtc`, `purge_script`, `eeprom_wp_on`, `eeprom_wp_off`, `format_disk`, `load_script`, `print_product_info`.
+
+---
+
+## 5. `socat` / `jq` Examples
+
+### Ping Daemon
+```bash
+echo '{"id":1,"method":"daemon.ping"}' | socat - UNIX-CONNECT:/run/wp5d/wp5d.sock | jq
+```
+```json
+{
+  "id": 1,
+  "ok": true,
+  "result": {
+    "version": "5.4.0",
+    "pid": 842,
+    "connected": true,
+    "model": "Witty Pi 5",
+    "fw_version": "1.8"
+  }
+}
+```
+
+### Read Fresh Status Snapshot
+```bash
+echo '{"id":2,"method":"status.get","params":{"fresh":true}}' | socat - UNIX-CONNECT:/run/wp5d/wp5d.sock | jq
+```
+```json
+{
+  "id": 2,
+  "ok": true,
+  "result": {
+    "model": "Witty Pi 5",
+    "model_id": 1,
+    "fw_version": "1.8",
+    "temperature_c": 24.500,
+    "power_mode": 0,
+    "vusb_v": 5.020,
+    "vin_v": 12.010,
+    "vout_v": 5.050,
+    "iout_a": 0.480,
+    "rpi_state": 1,
+    "startup_reason": "Button",
+    "shutdown_reason": "None",
+    "script_in_use": false,
+    "rtc_valid": true,
+    "rtc_time": {"year":2026,"month":12,"day":20,"hour":10,"minute":0,"second":0,"wday":0},
+    "dst": {"enabled":true,"offset_minutes":60,"fixed_date":false,"applied":false,"begin":{"month":3,"week":0,"weekday":0,"hour":2,"minute":0},"end":{"month":10,"week":0,"weekday":0,"hour":3,"minute":0}},
+    "startup_alarm": {"valid":false,"day":0,"hour":0,"minute":0,"second":0},
+    "shutdown_alarm": {"valid":false,"day":0,"hour":0,"minute":0,"second":0}
+  }
+}
+```
+
+### Set Config Key (requires root or write-group membership)
+```bash
+echo '{"id":3,"method":"config.set","params":{"key":"power_cut_delay","value":5}}' \
+  | socat - UNIX-CONNECT:/run/wp5d/wp5d.sock | jq
+```
+```json
+{"id":3,"ok":true,"result":{"key":"power_cut_delay","value":5}}
+```
+
+### Upload & Activate Schedule Script
+```bash
+B64="$(base64 -w0 my_schedule.wpi)"
+printf '{"id":4,"method":"schedule.upload","params":{"filename":"my_schedule.wpi","content_base64":"%s"}}\n' "$B64" \
+  | socat - UNIX-CONNECT:/run/wp5d/wp5d.sock | jq
+echo '{"id":5,"method":"schedule.activate","params":{"filename":"my_schedule.wpi"}}' \
+  | socat - UNIX-CONNECT:/run/wp5d/wp5d.sock | jq
+```
+
+### Download Log File
+```bash
+echo '{"id":6,"method":"log.download"}' \
+  | socat - UNIX-CONNECT:/run/wp5d/wp5d.sock \
+  | jq -r '.result.content_base64' | base64 -d > WittyPi5.log
+```
+
+### Unprivileged Write Rejection
+```bash
+echo '{"id":7,"method":"alarm.clear","params":{"which":"both"}}' \
+  | socat - UNIX-CONNECT:/run/wp5d/wp5d.sock | jq
+```
+```json
+{"id":7,"ok":false,"error":{"code":"EACCES","message":"Write permission denied"}}
+```
+
+---
+
+## 6. Poweroff / Reboot Socket-First Behavior
+
+`wp5d --poweroff` and `wp5d --reboot`:
+1. First attempt `wp5rpc_notify_power()` over the configured socket path (`--socket` / `WP5D_SOCKET` / `/run/wp5d/wp5d.sock`) so a live `wp5d` serializes the `0x47 = 2|3` write cleanly.
+2. Only on a **transport error** (socket missing, refused, or daemon unavailable during late systemd shutdown), fall back automatically to direct I2C `i2c_set(-1, I2C_ADMIN_SHUTDOWN, 2|3)`.
