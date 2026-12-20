@@ -18,7 +18,7 @@ Phase 3A adds a dependency-free **Newline-Delimited JSON (NDJSON)** RPC server d
 | **Max concurrent clients** | `16` (`WP5D_MAX_CLIENTS`) | Extra clients receive `EBUSY` and are closed |
 | **Idle client timeout** | `30000` ms (`WP5D_CLIENT_IDLE_TIMEOUT_MS`) | Closed cleanly |
 | **Non-blocking write timeout** | `10000` ms (`WP5_PROTO_WRITE_TIMEOUT_MS`) | Retries `EAGAIN`/`EWOULDBLOCK` via `poll(POLLOUT)` for responses larger than `SO_SNDBUF` (verified with `256 KiB` raw / `~350 KiB` base64 JSON) |
-| **Default RPC client timeout** | `5000` ms (`WP5RPC_DEFAULT_TIMEOUT_MS`); `180000` ms for `log.download` (`WP5RPC_LOG_DOWNLOAD_TIMEOUT_MS`) | `timeout_ms` argument to `wp5rpc_call()` |
+| **Default RPC client timeout** | `5000` ms (`WP5RPC_DEFAULT_TIMEOUT_MS`); `180000` ms for `log.download` and `log.tail` (`WP5RPC_LOG_DOWNLOAD_TIMEOUT_MS`) | `timeout_ms` argument to `wp5rpc_call()` |
 
 On clean shutdown (`SIGINT` or `SIGTERM`), `wp5d` closes all client connections, closes the listening socket, and unlinks both the socket file and `/run/wp5d.pid`.
 
@@ -57,7 +57,7 @@ Because the socket file mode is `0666`, every local user can connect and invoke 
 ```
 
 - `id` (optional): any JSON value (number, string, null); echoed verbatim in the response.
-- `method` (required): string naming one of the 21 RPC methods below.
+- `method` (required): string naming one of the 24 RPC methods below.
 - `params` (optional): JSON object (or `null` / omitted, treated as `{}`).
 
 ### Success Response
@@ -80,30 +80,32 @@ Because the socket file mode is `0666`, every local user can connect and invoke 
 | `EACCES` | `EACCES` / `EPERM` | Mutating method rejected by `SO_PEERCRED` write-group policy |
 | `ENOENT` | `ENOENT` | Unknown config key, unknown admin op, or remote file not found |
 | `EBUSY` | `EBUSY` | Too many concurrent clients (`> 16`) or cannot delete active schedule script |
-| `ENOSYS` | `ENOSYS` | Unknown RPC `method` |
+| `ENOSYS` | `ENOSYS` / `ENOTSUP` | Unknown RPC `method`, or extended firmware capability/config key not supported by the attached device/firmware (e.g., stock v1.8) |
 | `EMSGSIZE` | `EMSGSIZE` | Request line exceeds `64 KiB` or uploaded file exceeds firmware limit (`4000` bytes) |
 | `ETIMEDOUT` | `ETIMEDOUT` | Admin command busy wait timed out (`8000` ms) |
 | `EIO` | `EIO` | I2C error, RTC sync failure, or other device/OS I/O error |
 
 ---
 
-## 4. Method Reference (21 Methods)
+## 4. Method Reference (24 Methods)
 
-### 4.1 Read-Only Methods (`requires_write = false`, 9 methods)
+### 4.1 Read-Only Methods (`requires_write = false`, 11 methods)
 
 | Method | `params` | `result` |
 | :--- | :--- | :--- |
-| `daemon.ping` | `{}` | `{"version":"5.4.0","pid":123,"connected":true,"model":"Witty Pi 5","fw_version":"1.8","ntp_synced":true,"last_rtc_sync_epoch":1797764400}` (`fw_version` and `last_rtc_sync_epoch` may be `null`) |
-| `status.get` | `{"fresh":bool}` (default `false`; returns cached 1 s snapshot unless `true`) | Full `Wp5StatusSnapshot` object (see example below) |
+| `daemon.ping` | `{}` | `{"version":"5.4.0","pid":123,"connected":true,"model":"Witty Pi 5","fw_version":"1.8","ext_caps":7,"ntp_synced":true,"last_rtc_sync_epoch":1797764400}` (`fw_version` and `last_rtc_sync_epoch` may be `null`; additive `ext_caps` is `0` on stock v1.8) |
+| `status.get` | `{"fresh":bool}` (default `false`; returns cached 1 s snapshot unless `true`) | Full `Wp5StatusSnapshot` object including additive `ext_caps` and `ext_telemetry` (`null` on stock v1.8; see example below) |
 | `rtc.get` | `{}` | `{"valid":bool,"rtc_time":{"year":2026,"month":12,"day":20,"hour":10,"minute":0,"second":0,"wday":0}}` |
 | `alarm.get` | `{}` | `{"startup":{"valid":bool,"day":int,"hour":int,"minute":int,"second":int},"shutdown":{...}}` |
-| `config.get` | `{}` or `{"key":"<name>"}` | Without `key`: object mapping all readable keys to values. With `key`: `{"key":"<name>","value":<int\|float>}` |
+| `config.get` | `{}` or `{"key":"<name>"}` | Without `key`: object mapping all readable keys to values (omits unsupported keys). With `key`: `{"key":"<name>","value":<int\|float>}` |
 | `dst.get` | `{}` | `{"enabled":bool,"offset_minutes":int,"fixed_date":bool,"applied":bool,"begin":{...},"end":{...}}` |
 | `schedule.list` | `{}` | `{"files":["foo.wpi",...]}` |
 | `schedule.download` | `{"filename":"foo.wpi"}` | `{"filename":"foo.wpi","bytes":int,"content_base64":"..."}` |
 | `log.download` | `{"filename":"WittyPi5.log"}` (optional; defaults to `"WittyPi5.log"`) | `{"filename":"WittyPi5.log","bytes":int,"content_base64":"..."}` |
+| `log.live` | `{}` | `{"bytes":int,"content_base64":"..."}` (RAM ring-buffer snapshot via `0xA661`; requires `WP5_CAP_LOG_EXT`, `ENOSYS` on stock v1.8; default timeout `20000` ms) |
+| `log.tail` | `{"kb":0..255}` (optional; defaults to `8` KiB) | `{"kb":int,"bytes":int,"content_base64":"..."}` (flash log tail via `0xA762`; requires `WP5_CAP_LOG_EXT`, `ENOSYS` on stock v1.8; default timeout `180000` ms) |
 
-### 4.2 Mutating Methods (`requires_write = true`, 12 methods)
+### 4.2 Mutating Methods (`requires_write = true`, 13 methods)
 
 | Method | `params` | `result` |
 | :--- | :--- | :--- |
@@ -113,10 +115,11 @@ Because the socket file mode is `0666`, every local user can connect and invoke 
 | `config.set` | `{"key":"<name>","value":<int\|float>}` | `{"key":"<name>","value":<int\|float>}` |
 | `dst.set` | `{"preset":"cet"\|"wet"\|"eet"\|"us"}` **or** `{"offset_minutes":1..127,"fixed_date":bool,"begin":{...},"end":{...}}` | `{"enabled":true}` |
 | `dst.disable` | `{}` | `{"enabled":false}` |
-| `schedule.upload` | `{"filename":"foo.wpi","content_base64":"..."}` (ext `.wpi`/`.act`/`.skd`, `<= 4000` bytes, no `<`/`\|`/`>`/`\0`) | `{"filename":"foo.wpi","bytes":int}` |
+| `schedule.upload` | `{"filename":"foo.wpi","content_base64":"..."}` (ext `.wpi`/`.act`/`.skd`, `<= 4000` bytes, no `<`/`\|`/`>`/`\0`; auto-uses `0x4F` burst upload on extended firmware, falls back to legacy `0x43` on stock v1.8) | `{"filename":"foo.wpi","bytes":int}` |
 | `schedule.activate` | `{"filename":"foo.wpi"}` | `{"activated":"foo.wpi"}` |
 | `schedule.delete` | `{"filename":"foo.wpi"}` | `{"deleted":"foo.wpi"}` |
 | `schedule.purge` | `{}` | `{"purged":true}` |
+| `log.truncate` | `{}` | `{"truncated":true}` (truncates `/log/WittyPi5.log` and removes `.1` via `0xA863`; requires `WP5_CAP_LOG_EXT`, `ENOSYS` on stock v1.8; default timeout `20000` ms) |
 | `admin.exec` | `{"op":"<op_name>"}` (see table below) | `{"op":"<op_name>","admin_status":int}` |
 | `power.notify` | `{"action":"poweroff"\|"reboot"}` | `{"action":"poweroff"\|"reboot","code":2\|3}` |
 
@@ -126,7 +129,7 @@ For `dst.set` custom rules:
 
 *(Every mutating method that affects device state invalidates `wp5d`'s cached status snapshot so the next `status.get` refreshes from hardware.)*
 
-### 4.3 Canonical Config Keys (`wp5ops.c`, 20 keys)
+### 4.3 Canonical Config Keys (`wp5ops.c`, 22 keys)
 
 | Key | Register | Type | Range | Gating |
 | :--- | :--- | :--- | :--- | :--- |
@@ -150,6 +153,8 @@ For `dst.set` custom rules:
 | `below_temp_point` | `I2C_CONF_BELOW_TEMP_POINT` | int (signed) | `-30..80` | — |
 | `vin_hot_standby` | `I2C_CONF_VIN_HOT_STANDBY` | int | `0..1` | fw `>= 1.5`, non-Mini |
 | `voltage_confirm_count` | `I2C_CONF_VOLTAGE_CONFIRM_COUNT` | int | `0..5` | fw `>= 1.8` |
+| `low_voltage_debounce` | `I2C_CONF_LOW_VOLTAGE_DEBOUNCE` (`0x39`) | int | `0..60` | `WP5_CAP_TELEMETRY_EXT` (`ENOSYS` & omitted from `config.get {}` on stock v1.8) |
+| `early_power_cut` | `I2C_CONF_EARLY_POWER_CUT` (`0x3A`) | int | `0..1` | `WP5_CAP_TELEMETRY_EXT` (`ENOSYS` & omitted from `config.get {}` on stock v1.8) |
 
 ### 4.4 `admin.exec` Operation Names (10 ops)
 
@@ -173,6 +178,7 @@ echo '{"id":1,"method":"daemon.ping"}' | socat - UNIX-CONNECT:/run/wp5d/wp5d.soc
     "connected": true,
     "model": "Witty Pi 5",
     "fw_version": "1.8",
+    "ext_caps": 7,
     "ntp_synced": true,
     "last_rtc_sync_epoch": 1797764400
   }
@@ -205,7 +211,16 @@ echo '{"id":2,"method":"status.get","params":{"fresh":true}}' | socat - UNIX-CON
     "rtc_time": {"year":2026,"month":12,"day":20,"hour":10,"minute":0,"second":0,"wday":0},
     "dst": {"enabled":true,"offset_minutes":60,"fixed_date":false,"applied":false,"begin":{"month":3,"week":0,"weekday":0,"hour":2,"minute":0},"end":{"month":10,"week":0,"weekday":0,"hour":3,"minute":0}},
     "startup_alarm": {"valid":false,"day":0,"hour":0,"minute":0,"second":0},
-    "shutdown_alarm": {"valid":false,"day":0,"hour":0,"minute":0,"second":0}
+    "shutdown_alarm": {"valid":false,"day":0,"hour":0,"minute":0,"second":0},
+    "ext_caps": 7,
+    "ext_telemetry": {
+      "rpi_3v3_present": true,
+      "hw_watchdog_reboot": false,
+      "vin_recoverable": false,
+      "usb_msc_mounted": false,
+      "failover_count": 0,
+      "watchdog_resets": 0
+    }
   }
 }
 ```
@@ -284,12 +299,12 @@ Precedence: CLI flag > env var > default. Failed `system_to_rtc()` writes or amb
 `wp5ctl` is a scriptable C11 CLI communicating strictly over `wp5rpc` (zero direct I2C access).
 
 ### Global Flags & Exit Codes
-- Flags (accepted before or after subcommand): `--socket <path>`, `--timeout <ms>` (default `5000` ms fast / `20000` ms slow ops / `180000` ms `log.download`), `--json`, `-h`/`--help`, `-V`/`--version`.
+- Flags (accepted before or after subcommand): `--socket <path>`, `--timeout <ms>` (default `5000` ms fast / `20000` ms slow ops including `log.live` & `log.truncate` / `180000` ms `log.download` & `log.tail`), `--json`, `-h`/`--help`, `-V`/`--version`.
 - Exit codes: **`0`** success, **`1`** RPC/I/O/permission error (`[<CODE>] <message>` on `stderr`, or JSON error with `--json`), **`2`** invalid CLI arguments/usage.
 
-### Subcommands (All 21 RPC Methods)
+### Subcommands (All 24 RPC Methods)
 - `wp5ctl ping` → `daemon.ping`
-- `wp5ctl status [--fresh]` → `status.get`
+- `wp5ctl status [--fresh]` → `status.get` (prints `Telemetry: 3v3=... hw_wdt_reboot=... vin_recoverable=... usb_msc=... failovers=... wdt_resets=...` when `ext_telemetry` is present; omitted on stock v1.8)
 - `wp5ctl rtc get` → `rtc.get`
 - `wp5ctl rtc sync {to-rtc|to-sys|network}` → `rtc.sync`
 - `wp5ctl alarm get` → `alarm.get`
@@ -310,6 +325,9 @@ Precedence: CLI flag > env var > default. Failed `system_to_rtc()` writes or amb
 - `wp5ctl schedule delete <filename>` → `schedule.delete`
 - `wp5ctl schedule purge` → `schedule.purge`
 - `wp5ctl log download [<filename>] [-o <path>]` → `log.download` (defaults to `WittyPi5.log`, `180000` ms timeout unless `--timeout` is passed)
+- `wp5ctl log live [-o <path>]` → `log.live` (RAM ring-buffer snapshot, raw bytes to file or `stdout`, `20000` ms default timeout)
+- `wp5ctl log tail [--kb <1..255>] [-o <path>]` → `log.tail` (defaults to `8` KiB, raw bytes to file or `stdout`, `180000` ms default timeout)
+- `wp5ctl log truncate` → `log.truncate` (truncates `/log/WittyPi5.log` and removes `.1`; requires write permission)
 - `wp5ctl admin <op>` → `admin.exec` (validates against the 10 ops above)
 - `wp5ctl power notify {poweroff|reboot}` → `power.notify`
 
