@@ -5,7 +5,12 @@ After=remote-fs.target
 [Service]
 Type=simple
 WorkingDirectory=/usr/bin/
+EnvironmentFile=-/etc/default/wp5d
+RuntimeDirectory=wp5d
+RuntimeDirectoryMode=0755
 ExecStart=/usr/bin/wp5d
+KillSignal=SIGTERM
+TimeoutStopSec=10
 Restart=on-failure
 StandardOutput=append:/var/log/wp5d.log
 StandardError=append:/var/log/wp5d.log

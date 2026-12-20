@@ -1,0 +1,10 @@
+/var/log/wp5d.log {
+    weekly
+    rotate 4
+    compress
+    delaycompress
+    missingok
+    notifempty
+    copytruncate
+    maxsize 5M
+}

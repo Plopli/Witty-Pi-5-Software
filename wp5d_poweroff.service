@@ -5,6 +5,7 @@ Before=umount.target
 
 [Service]
 Type=oneshot
+EnvironmentFile=-/etc/default/wp5d
 ExecStart=/usr/bin/wp5d --poweroff
 
 [Install]

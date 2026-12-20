@@ -1,0 +1,15 @@
+# Witty Pi 5 daemon (wp5d) runtime configuration
+# Uncomment and edit values as needed, then run: sudo systemctl restart wp5d
+
+# Unix domain socket path for wp5ctl / wp5 RPC access
+# WP5D_SOCKET=/run/wp5d/wp5d.sock
+
+# Linux group allowed to perform mutating RPC calls without root
+# Use a group name, numeric GID, or 'none'/'root' for root-only writes
+# WP5D_WRITE_GROUP=wittypi
+
+# Periodic NTP-to-RTC drift check interval in seconds (0 disables periodic sync)
+# WP5D_RTC_SYNC_INTERVAL=21600
+
+# Minimum clock drift in seconds before updating RTC from NTP-synced system time
+# WP5D_RTC_DRIFT_THRESHOLD=2
