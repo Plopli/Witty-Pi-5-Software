@@ -1181,6 +1181,18 @@ bool get_rtc_time(DateTime * dt) {
 }
 
 
+static int max_day_for_month(int year, int month) {
+    static const int days[12] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+    if (month < 1 || month > 12) {
+        return 0;
+    }
+    if (month == 2 && (year % 4 == 0 && (year % 100 != 0 || year % 400 == 0))) {
+        return 29;
+    }
+    return days[month - 1];
+}
+
+
 /**
  * Check if the time stored in DateTime is valid
  * 
@@ -1191,7 +1203,17 @@ bool is_time_valid(DateTime * dt) {
     if (!dt) {
         return false;
     }
-    return dt->sec < 60 && dt->min < 60 && dt->hour < 24 && dt->day > 0 && dt->day <= 31 && dt->month > 0 && dt->month <= 12 && dt->year > 2024;
+    if (dt->year <= 2024 || dt->year > 2099) {
+        return false;
+    }
+    if (dt->month < 1 || dt->month > 12) {
+        return false;
+    }
+    int max_day = max_day_for_month(dt->year, dt->month);
+    return dt->day >= 1 && dt->day <= max_day &&
+           dt->hour >= 0 && dt->hour < 24 &&
+           dt->min >= 0 && dt->min < 60 &&
+           dt->sec >= 0 && dt->sec < 60;
 }
 
 

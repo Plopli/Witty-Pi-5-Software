@@ -113,9 +113,20 @@ static void test_pure_helpers(void) {
     bad = valid; bad.min = 60;    assert(!is_time_valid(&bad));
     bad = valid; bad.sec = 60;    assert(!is_time_valid(&bad));
 
-    /* TODO(phase2-bugfix): is_time_valid() accepts impossible calendar dates such as Feb 30 */
-    DateTime feb30 = {.year = 2026, .month = 2, .day = 30, .hour = 12, .min = 0, .sec = 0};
-    assert(is_time_valid(&feb30));
+    DateTime bad_cal = {.year = 2026, .month = 2, .day = 30, .hour = 12, .min = 0, .sec = 0};
+    assert(!is_time_valid(&bad_cal));
+
+    bad_cal = (DateTime){.year = 2026, .month = 4, .day = 31, .hour = 12, .min = 0, .sec = 0};
+    assert(!is_time_valid(&bad_cal));
+
+    bad_cal = (DateTime){.year = 2026, .month = 2, .day = 29, .hour = 12, .min = 0, .sec = 0};
+    assert(!is_time_valid(&bad_cal));
+
+    DateTime leap_ok = {.year = 2028, .month = 2, .day = 29, .hour = 12, .min = 0, .sec = 0};
+    assert(is_time_valid(&leap_ok));
+
+    bad_cal = (DateTime){.year = 2100, .month = 1, .day = 1, .hour = 0, .min = 0, .sec = 0};
+    assert(!is_time_valid(&bad_cal));
 }
 
 /* --------------------------------------------------------------------------

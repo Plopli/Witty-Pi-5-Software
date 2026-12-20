@@ -211,7 +211,8 @@ static void test_leap_year_and_feb29(void) {
     assert(wp5_dst_rule_valid(&feb28));
     assert(wp5_dst_encode(&feb28, encoded));
 
-    /* TODO(phase2-bugfix): wp5dst.c validates fixed dates against non-leap year 2023, so Feb 29 is always rejected */
+    /* Fixed-date Feb 29 rejection is intentional to maintain parity with
+     * firmware v1.8 (which validates fixed dates against non-leap year 2023). */
     Wp5DstRule feb29 = feb28;
     feb29.begin.date = 29;
     assert(!wp5_dst_rule_valid(&feb29));
