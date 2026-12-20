@@ -17,7 +17,7 @@ Phase 3A adds a dependency-free **Newline-Delimited JSON (NDJSON)** RPC server d
 | **Max response line** | `4194304` bytes (`4 MiB`, `WP5_PROTO_MAX_RESP_BYTES`) | — |
 | **Max concurrent clients** | `16` (`WP5D_MAX_CLIENTS`) | Extra clients receive `EBUSY` and are closed |
 | **Idle client timeout** | `30000` ms (`WP5D_CLIENT_IDLE_TIMEOUT_MS`) | Closed cleanly |
-| **Default RPC client timeout** | `5000` ms (`WP5RPC_DEFAULT_TIMEOUT_MS`) | `timeout_ms` argument to `wp5rpc_call()` |
+| **Default RPC client timeout** | `5000` ms (`WP5RPC_DEFAULT_TIMEOUT_MS`); `180000` ms for `log.download` (`WP5RPC_LOG_DOWNLOAD_TIMEOUT_MS`) | `timeout_ms` argument to `wp5rpc_call()` |
 
 On clean shutdown (`SIGINT` or `SIGTERM`), `wp5d` closes all client connections, closes the listening socket, and unlinks both the socket file and `/run/wp5d.pid`.
 
@@ -283,7 +283,7 @@ Precedence: CLI flag > env var > default. Failed `system_to_rtc()` writes or amb
 `wp5ctl` is a scriptable C11 CLI communicating strictly over `wp5rpc` (zero direct I2C access).
 
 ### Global Flags & Exit Codes
-- Flags (accepted before or after subcommand): `--socket <path>`, `--timeout <ms>` (default `5000` ms fast / `20000` ms slow ops), `--json`, `-h`/`--help`, `-V`/`--version`.
+- Flags (accepted before or after subcommand): `--socket <path>`, `--timeout <ms>` (default `5000` ms fast / `20000` ms slow ops / `180000` ms `log.download`), `--json`, `-h`/`--help`, `-V`/`--version`.
 - Exit codes: **`0`** success, **`1`** RPC/I/O/permission error (`[<CODE>] <message>` on `stderr`, or JSON error with `--json`), **`2`** invalid CLI arguments/usage.
 
 ### Subcommands (All 21 RPC Methods)
@@ -308,7 +308,7 @@ Precedence: CLI flag > env var > default. Failed `system_to_rtc()` writes or amb
 - `wp5ctl schedule download <filename> [-o <path>]` → `schedule.download` (raw bytes to file or `stdout`)
 - `wp5ctl schedule delete <filename>` → `schedule.delete`
 - `wp5ctl schedule purge` → `schedule.purge`
-- `wp5ctl log download [<filename>] [-o <path>]` → `log.download` (defaults to `WittyPi5.log`)
+- `wp5ctl log download [<filename>] [-o <path>]` → `log.download` (defaults to `WittyPi5.log`, `180000` ms timeout unless `--timeout` is passed)
 - `wp5ctl admin <op>` → `admin.exec` (validates against the 10 ops above)
 - `wp5ctl power notify {poweroff|reboot}` → `power.notify`
 
