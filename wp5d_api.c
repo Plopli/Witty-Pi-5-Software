@@ -1071,6 +1071,7 @@ static void process_client_read(Wp5dApiServer *srv, Wp5dClient *c, Wp5dRuntime *
                     if (resp.data && !resp.oom) {
                         wrc = wp5_proto_write_line(c->fd, resp.data, resp.len);
                     }
+                    c->last_active_ms = now_mono_ms();
                     wp5_json_free(&resp);
                     c->len = 0;
                     if (wrc != 0) {

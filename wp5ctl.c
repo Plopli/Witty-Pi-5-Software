@@ -50,6 +50,18 @@ static int eff_timeout(const CtlOpts *opts, int default_ms) {
     return opts->has_timeout ? opts->timeout_ms : default_ms;
 }
 
+#ifdef WP5CTL_TEST_BUILD
+int wp5ctl_default_timeout_for_method(const char *method);
+#else
+static
+#endif
+int wp5ctl_default_timeout_for_method(const char *method) {
+    if (method && strcmp(method, "log.download") == 0) {
+        return WP5RPC_LOG_DOWNLOAD_TIMEOUT_MS;
+    }
+    return WP5CTL_SLOW_TIMEOUT_MS;
+}
+
 static void print_usage(FILE *fp) {
     fputs(
         "Usage: wp5ctl [global options] <command> [args...]\n"
@@ -751,7 +763,8 @@ static int cmd_download_common(const CtlOpts *opts, const char *method, const ch
     }
     char *res = NULL;
     Wp5RpcError err;
-    int rc = wp5rpc_call(opts->sock_path, method, p.data, eff_timeout(opts, WP5CTL_SLOW_TIMEOUT_MS), &res, &err);
+    int default_tmo = wp5ctl_default_timeout_for_method(method);
+    int rc = wp5rpc_call(opts->sock_path, method, p.data, eff_timeout(opts, default_tmo), &res, &err);
     wp5_json_free(&p);
     if (rc != 0) return emit_rpc_error(opts, &err);
 

@@ -10,7 +10,8 @@
 #include "wp5ops.h"
 #include "wp5proto.h"
 
-#define WP5RPC_DEFAULT_TIMEOUT_MS 5000
+#define WP5RPC_DEFAULT_TIMEOUT_MS      5000
+#define WP5RPC_LOG_DOWNLOAD_TIMEOUT_MS 180000
 
 typedef struct {
     char code[32];

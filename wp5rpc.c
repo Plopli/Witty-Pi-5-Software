@@ -427,7 +427,7 @@ int wp5rpc_activate_schedule(const char *socket_path, const char *filename, Wp5R
 }
 
 static int download_common(const char *socket_path, const char *method, const char *filename,
-                           uint8_t **data_out, size_t *len_out, Wp5RpcError *err_out) {
+                           int timeout_ms, uint8_t **data_out, size_t *len_out, Wp5RpcError *err_out) {
     if (!data_out || !len_out) return -EINVAL;
     *data_out = NULL;
     *len_out = 0;
@@ -438,7 +438,7 @@ static int download_common(const char *socket_path, const char *method, const ch
         wp5_json_append_cstr(&p, "{}");
     }
     char *res = NULL;
-    int rc = wp5rpc_call(socket_path, method, p.data, 30000, &res, err_out);
+    int rc = wp5rpc_call(socket_path, method, p.data, timeout_ms, &res, err_out);
     wp5_json_free(&p);
     if (rc != 0) return rc;
 
@@ -458,7 +458,7 @@ static int download_common(const char *socket_path, const char *method, const ch
 
 int wp5rpc_download_schedule(const char *socket_path, const char *filename,
                              uint8_t **data_out, size_t *len_out, Wp5RpcError *err_out) {
-    return download_common(socket_path, "schedule.download", filename, data_out, len_out, err_out);
+    return download_common(socket_path, "schedule.download", filename, 30000, data_out, len_out, err_out);
 }
 
 int wp5rpc_delete_schedule(const char *socket_path, const char *filename, Wp5RpcError *err_out) {
@@ -475,7 +475,8 @@ int wp5rpc_purge_schedule(const char *socket_path, Wp5RpcError *err_out) {
 
 int wp5rpc_download_log(const char *socket_path, const char *filename,
                         uint8_t **data_out, size_t *len_out, Wp5RpcError *err_out) {
-    return download_common(socket_path, "log.download", filename, data_out, len_out, err_out);
+    return download_common(socket_path, "log.download", filename, WP5RPC_LOG_DOWNLOAD_TIMEOUT_MS,
+                           data_out, len_out, err_out);
 }
 
 int wp5rpc_exec_admin(const char *socket_path, const char *op_name, Wp5RpcError *err_out) {

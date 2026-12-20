@@ -14,6 +14,7 @@
 #include "tests/mock_wp5.h"
 
 extern int wp5ctl_main_impl(int argc, char *argv[], FILE *out, FILE *err);
+extern int wp5ctl_default_timeout_for_method(const char *method);
 
 static void make_temp_path(char *buf, size_t size, const char *tmpl) {
     snprintf(buf, size, "%s", tmpl);
@@ -325,6 +326,16 @@ int main(void) {
 
     char *a_log_s[] = {"wp5ctl", "--socket", sock_path, "log", "download"};
     assert(run_ctl(5, a_log_s, &out, &err) == 0);
+    assert(strcmp(out, log_data) == 0);
+    free(out); free(err);
+
+    /* Verify log.download defaults to 180 s while schedule.download stays 20 s, and --timeout overrides */
+    assert(wp5ctl_default_timeout_for_method("log.download") == WP5RPC_LOG_DOWNLOAD_TIMEOUT_MS);
+    assert(WP5RPC_LOG_DOWNLOAD_TIMEOUT_MS == 180000);
+    assert(wp5ctl_default_timeout_for_method("schedule.download") == 20000);
+
+    char *a_log_tmo[] = {"wp5ctl", "--socket", sock_path, "--timeout", "60000", "log", "download"};
+    assert(run_ctl(7, a_log_tmo, &out, &err) == 0);
     assert(strcmp(out, log_data) == 0);
     free(out); free(err);
 
