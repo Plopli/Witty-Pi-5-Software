@@ -89,7 +89,7 @@ clean:
 	rm -f wp5ctl
 	rm -f wp5d
 	rm -f wp5lib.o wp5dst.o wp5ops.o wp5proto.o wp5d_api.o wp5rpc.o
-	rm -f tests/test_dst tests/test_wp5lib tests/test_wp5d tests/test_wp5ops tests/test_wp5proto tests/test_wp5rpc tests/test_wp5ctl tests/wp5lib_test.o tests/wp5ops_test.o tests/wp5proto_test.o tests/wp5d_api_test.o tests/wp5rpc_test.o tests/wp5ctl_test.o
+	rm -f tests/test_dst tests/test_wp5lib tests/test_wp5d tests/test_wp5ops tests/test_wp5proto tests/test_wp5rpc tests/test_wp5ctl tests/test_wp5 tests/wp5lib_test.o tests/wp5ops_test.o tests/wp5proto_test.o tests/wp5d_api_test.o tests/wp5rpc_test.o tests/wp5ctl_test.o tests/wp5_test.o
 
 # Host-side tests; do not require Raspberry Pi hardware or an I2C adapter.
 SANITIZE ?= 1
@@ -125,4 +125,7 @@ test:
 	$(CC) $(TEST_CFLAGS) -DWP5CTL_TEST_BUILD -I. -c wp5ctl.c -o tests/wp5ctl_test.o
 	$(CC) $(TEST_CFLAGS) -I. -o tests/test_wp5ctl tests/test_wp5ctl.c tests/wp5ctl_test.o tests/mock_wp5.c wp5dst.c tests/wp5lib_test.o tests/wp5ops_test.o tests/wp5proto_test.o tests/wp5d_api_test.o tests/wp5rpc_test.o -lm -lpthread $(TEST_LDFLAGS)
 	./tests/test_wp5ctl
-	rm -f tests/test_wp5lib tests/test_wp5d tests/test_wp5ops tests/test_wp5proto tests/test_wp5rpc tests/test_wp5ctl tests/wp5lib_test.o tests/wp5ops_test.o tests/wp5proto_test.o tests/wp5d_api_test.o tests/wp5rpc_test.o tests/wp5ctl_test.o
+	$(CC) $(TEST_CFLAGS) -DWP5_TEST_BUILD -I. -c wp5.c -o tests/wp5_test.o
+	$(CC) $(TEST_CFLAGS) -I. -o tests/test_wp5 tests/test_wp5.c tests/wp5_test.o tests/mock_wp5.c wp5dst.c tests/wp5lib_test.o tests/wp5ops_test.o tests/wp5proto_test.o tests/wp5d_api_test.o tests/wp5rpc_test.o -lm -lpthread $(TEST_LDFLAGS)
+	./tests/test_wp5
+	rm -f tests/test_wp5lib tests/test_wp5d tests/test_wp5ops tests/test_wp5proto tests/test_wp5rpc tests/test_wp5ctl tests/test_wp5 tests/wp5lib_test.o tests/wp5ops_test.o tests/wp5proto_test.o tests/wp5d_api_test.o tests/wp5rpc_test.o tests/wp5ctl_test.o tests/wp5_test.o
