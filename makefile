@@ -54,6 +54,9 @@ debpkg: wp5d wp5
 wp5: wp5.c wp5lib.o wp5dst.o
 	$(CC) $(CFLAGS) -o wp5 wp5.c wp5lib.o wp5dst.o
 
+wp5ctl: wp5ctl.c wp5rpc.o wp5proto.o wp5ops.o wp5lib.o wp5dst.o
+	$(CC) $(CFLAGS) -o wp5ctl wp5ctl.c wp5rpc.o wp5proto.o wp5ops.o wp5lib.o wp5dst.o -lm
+
 wp5d: wp5d.c wp5lib.o wp5dst.o wp5ops.o wp5proto.o wp5d_api.o wp5rpc.o
 	$(CC) $(CFLAGS) -o wp5d wp5d.c wp5lib.o wp5dst.o wp5ops.o wp5proto.o wp5d_api.o wp5rpc.o -lm
 
@@ -83,6 +86,7 @@ clean:
 	rm -f debpkg/lib/systemd/system/wp5d_poweroff.service
 	rm -f debpkg/lib/systemd/system/wp5d_reboot.service
 	rm -f wp5
+	rm -f wp5ctl
 	rm -f wp5d
 	rm -f wp5lib.o wp5dst.o wp5ops.o wp5proto.o wp5d_api.o wp5rpc.o
 	rm -f tests/test_dst tests/test_wp5lib tests/test_wp5d tests/test_wp5ops tests/test_wp5proto tests/test_wp5rpc tests/wp5lib_test.o tests/wp5ops_test.o tests/wp5proto_test.o tests/wp5d_api_test.o tests/wp5rpc_test.o
