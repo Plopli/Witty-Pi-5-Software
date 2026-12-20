@@ -17,6 +17,7 @@ Phase 3A adds a dependency-free **Newline-Delimited JSON (NDJSON)** RPC server d
 | **Max response line** | `4194304` bytes (`4 MiB`, `WP5_PROTO_MAX_RESP_BYTES`) | — |
 | **Max concurrent clients** | `16` (`WP5D_MAX_CLIENTS`) | Extra clients receive `EBUSY` and are closed |
 | **Idle client timeout** | `30000` ms (`WP5D_CLIENT_IDLE_TIMEOUT_MS`) | Closed cleanly |
+| **Non-blocking write timeout** | `10000` ms (`WP5_PROTO_WRITE_TIMEOUT_MS`) | Retries `EAGAIN`/`EWOULDBLOCK` via `poll(POLLOUT)` for responses larger than `SO_SNDBUF` (verified with `256 KiB` raw / `~350 KiB` base64 JSON) |
 | **Default RPC client timeout** | `5000` ms (`WP5RPC_DEFAULT_TIMEOUT_MS`); `180000` ms for `log.download` (`WP5RPC_LOG_DOWNLOAD_TIMEOUT_MS`) | `timeout_ms` argument to `wp5rpc_call()` |
 
 On clean shutdown (`SIGINT` or `SIGTERM`), `wp5d` closes all client connections, closes the listening socket, and unlinks both the socket file and `/run/wp5d.pid`.
