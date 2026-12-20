@@ -1,3 +1,4 @@
+#define _GNU_SOURCE
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdbool.h>
@@ -19,105 +20,166 @@
 #define PID_FILE_PATH           "/run/wp5d.pid"
 
 
-bool running = true;
+typedef struct {
+    const char *pid_file;
+    void (*poll_sleep_fn)(void *ctx);
+    void (*shutdown_fn)(void *ctx);
+    void *ctx;
+    int max_iterations; /* <= 0 means run indefinitely */
+} Wp5dConfig;
 
-int i2c_dev = -1;
+
+static volatile sig_atomic_t g_stop_requested = 0;
+static volatile sig_atomic_t g_stop_signal = 0;
 
 
 /**
- * Signal handler
+ * Async-signal-safe signal handler for SIGINT and SIGTERM.
  */
-void handle_signal(int signum) {
-    
-    print_log("Caught signal %d\n", signum);
-    
-    running = false;
-    
-    close_i2c_device(i2c_dev);
-    
-    print_log("Exit now.\n");
-    
-    exit(0);
+static void handle_signal(int signum) {
+    g_stop_signal = signum;
+    g_stop_requested = 1;
 }
 
 
-/**
- * Main function
- */
-int main(int argc, char *argv[]) {
+static void default_poll_sleep(void *ctx) {
+    (void)ctx;
+    sleep(1);
+}
 
-    // Check for existing instance
-    FILE *fp;
-    pid_t existing_pid;
-    char line[10];
-    fp = fopen(PID_FILE_PATH, "r");
+
+static void default_shutdown(void *ctx) {
+    (void)ctx;
+    int rc = system(SHUTDOWN_CMD);
+    (void)rc;
+}
+
+
+static int detect_wittypi_model(int i2c_dev) {
+    if (i2c_dev < 0) {
+        return MODEL_UNKNOWN;
+    }
+
+    int fw_id = i2c_get_impl(i2c_dev, I2C_FW_ID, false);
+    switch (fw_id) {
+        case FW_ID_WITTYPI_5:
+            return MODEL_WITTYPI_5;
+        case FW_ID_WITTYPI_5_MINI:
+            return MODEL_WITTYPI_5_MINI;
+        case FW_ID_WITTYPI_5_L3V7:
+            return MODEL_WITTYPI_5_L3V7;
+        default:
+            return MODEL_UNKNOWN;
+    }
+}
+
+
+static int wp5d_main_impl(int argc, char *argv[], const Wp5dConfig *cfg) {
+    const char *pid_file = (cfg && cfg->pid_file) ? cfg->pid_file : PID_FILE_PATH;
+    void (*poll_sleep_fn)(void *ctx) = (cfg && cfg->poll_sleep_fn) ? cfg->poll_sleep_fn : default_poll_sleep;
+    void (*shutdown_fn)(void *ctx) = (cfg && cfg->shutdown_fn) ? cfg->shutdown_fn : default_shutdown;
+    void *ctx = cfg ? cfg->ctx : NULL;
+    int max_iterations = cfg ? cfg->max_iterations : 0;
+
+    /* Process --poweroff and --reboot BEFORE touching PID file or signaling
+     * any running wp5d daemon instance. */
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--poweroff") == 0) {
+            return i2c_set(-1, I2C_ADMIN_SHUTDOWN, ADMIN_RPI_POWERING_OFF) ? 0 : 1;
+        }
+        if (strcmp(argv[i], "--reboot") == 0) {
+            return i2c_set(-1, I2C_ADMIN_SHUTDOWN, ADMIN_RPI_REBOOTING) ? 0 : 1;
+        }
+    }
+
+    /* Check for existing daemon instance */
+    FILE *fp = fopen(pid_file, "r");
     if (fp != NULL) {
+        char line[32];
         if (fgets(line, sizeof(line), fp) != NULL) {
-            existing_pid = atoi(line);
+            pid_t existing_pid = (pid_t)atoi(line);
             fclose(fp);
 
-            if (kill(existing_pid, 0) == 0) {
-                if (kill(existing_pid, SIGINT) == 0) {
-                    print_log("Sent SIGINT to PID=%d\n", existing_pid);
+            if (existing_pid > 0 && existing_pid != getpid()) {
+                if (kill(existing_pid, 0) == 0) {
+                    if (kill(existing_pid, SIGINT) == 0) {
+                        print_log("Sent SIGINT to PID=%d\n", existing_pid);
+                    } else {
+                        print_log("Sending SIGINT failed.\n");
+                    }
                 } else {
-                    print_log("Sending SIGINT failed.\n");
+                    print_log("PID file %s (PID=%d) is outdated, deleting it...\n", pid_file, existing_pid);
+                    unlink(pid_file);
                 }
             } else {
-                print_log("PID file is outdated, deleting it...\n", PID_FILE_PATH, existing_pid);
-                unlink(PID_FILE_PATH);
+                print_log("PID file %s has invalid PID, deleting it...\n", pid_file);
+                unlink(pid_file);
             }
         } else {
-            print_log("Can not read PID file, deleting it...\n", PID_FILE_PATH);
+            print_log("Can not read PID file %s, deleting it...\n", pid_file);
             fclose(fp);
-            unlink(PID_FILE_PATH);
+            unlink(pid_file);
         }
     }
 
-    // Process --poweroff and --reboot arguments
-    for (int i = 1; i < argc; i ++) {
-        if (strcmp(argv[i], "--poweroff") == 0) {
-            i2c_set(-1, I2C_ADMIN_SHUTDOWN, ADMIN_RPI_POWERING_OFF);
-            exit(0);
-        } 
-        if (strcmp(argv[i], "--reboot") == 0) {
-            i2c_set(-1, I2C_ADMIN_SHUTDOWN, ADMIN_RPI_REBOOTING);
-            exit(0);
-        }
-    }
-    
-    // Save PID to file
+    /* Save PID to file */
     pid_t current_pid = getpid();
     print_log("Witty Pi 5 daemon V%s started. PID = %d\n", SOFTWARE_VERSION_STR, current_pid);
-    fp = fopen(PID_FILE_PATH, "w");
+    fp = fopen(pid_file, "w");
     if (fp == NULL) {
-        print_log("Can not write to PID file: %s\n", PID_FILE_PATH);
-        exit(EXIT_FAILURE);
+        print_log("Can not write to PID file: %s\n", pid_file);
+        return EXIT_FAILURE;
     }
     fprintf(fp, "%d", current_pid);
     fclose(fp);
-    
-    // Register signal handler
-    signal(SIGINT, handle_signal);
+    bool wrote_pid_file = true;
 
-    // Print system information
+    /* Reset stop flags and register async-signal-safe SIGINT/SIGTERM handlers */
+    g_stop_requested = 0;
+    g_stop_signal = 0;
+
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = handle_signal;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0;
+    sigaction(SIGINT, &sa, NULL);
+    sigaction(SIGTERM, &sa, NULL);
+
+    /* Print system and Raspberry Pi information */
     print_sys_info();
-    
-    // Print Raspberry Pi information
     print_pi_info();
-    
-    // Main loop
-    i2c_dev = open_i2c_device();
+
+    /* Main loop: reuse a single I2C descriptor instead of reopening each poll */
+    int i2c_dev = open_i2c_device();
     int cur_model = MODEL_UNKNOWN;
-    while (running) {
-        sleep(1);
-        
-        // Try to connect Witty Pi
-        int model = get_wittypi_model();
+    int iterations = 0;
+
+    while (!g_stop_requested) {
+        if (max_iterations > 0 && iterations >= max_iterations) {
+            break;
+        }
+        iterations++;
+
+        poll_sleep_fn(ctx);
+        if (g_stop_requested) {
+            break;
+        }
+
+        if (i2c_dev < 0) {
+            i2c_dev = open_i2c_device();
+            if (i2c_dev < 0) {
+                continue;
+            }
+        }
+
+        /* Try to connect Witty Pi */
+        int model = detect_wittypi_model(i2c_dev);
         if (model != cur_model && model > MODEL_UNKNOWN && model < wittypi_models_count) {
             cur_model = model;
             print_log("Connected to %s\n", wittypi_models[model]);
-            
-            // Synchronize time once
+
+            /* Synchronize time once */
             DateTime dt;
             if (get_rtc_time(&dt) && is_time_valid(&dt)) {
                 print_log("RTC has valid time, write RTC time into system...\n");
@@ -134,33 +196,47 @@ int main(int argc, char *argv[]) {
                     print_log("Failed :(\n");
                 }
             }
-            
-            // Print startup reason once
+
+            /* Print startup reason once */
             int reason = get_startup_reason();
             print_log("Startup reason: %s\n", action_reasons[reason >= action_reasons_count ? ACTION_REASON_UNKNOWN : reason]);
         }
-        if (model == MODEL_UNKNOWN) {   // Witty Pi not detected, retry later
+        if (model == MODEL_UNKNOWN) {
             continue;
         }
-       
-        if (i2c_get(i2c_dev, I2C_ADMIN_SHUTDOWN) == ADMIN_TURN_RPI_OFF) {   // Poll for shutdown request / implicitly send heartbeat
+
+        /* Poll for shutdown request / implicitly send heartbeat */
+        if (i2c_get(i2c_dev, I2C_ADMIN_SHUTDOWN) == ADMIN_TURN_RPI_OFF) {
             print_log("Detected shutdown request, clearing and shutdown...\n");
-                    
+
             if (!i2c_set(i2c_dev, I2C_ADMIN_SHUTDOWN, 0)) {
                 print_log("Failed clearing shutdown request.\n");
             }
-            
-            // Print shutdown reason
+
+            /* Print shutdown reason */
             int reason = get_shutdown_reason();
             print_log("Shutdown reason: %s\n", action_reasons[reason >= action_reasons_count ? ACTION_REASON_UNKNOWN : reason]);
-            
-            // Shutdown the system
-            system(SHUTDOWN_CMD);
+
+            shutdown_fn(ctx);
             break;
         }
     }
-    
-    // Clean up and exit
+
+    if (g_stop_requested) {
+        print_log("Caught signal %d\n", (int)g_stop_signal);
+        print_log("Exit now.\n");
+    }
+
     close_i2c_device(i2c_dev);
+    if (wrote_pid_file) {
+        unlink(pid_file);
+    }
     return 0;
 }
+
+
+#ifndef WP5D_TEST_BUILD
+int main(int argc, char *argv[]) {
+    return wp5d_main_impl(argc, argv, NULL);
+}
+#endif
