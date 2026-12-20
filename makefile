@@ -55,9 +55,16 @@ clean:
 	rm -f wp5
 	rm -f wp5d
 	rm -f wp5lib.o wp5dst.o
+	rm -f tests/test_dst tests/test_wp5lib tests/wp5lib_test.o
 
 # Host-side tests; do not require Raspberry Pi hardware or an I2C adapter.
+TEST_CFLAGS := -std=gnu11 -Wall -Wextra -Werror
+
 test:
-	$(CC) -std=gnu11 -Wall -Wextra -Werror -I. -o tests/test_dst tests/test_dst.c wp5dst.c
+	$(CC) $(TEST_CFLAGS) -I. -o tests/test_dst tests/test_dst.c wp5dst.c
 	./tests/test_dst
 	rm -f tests/test_dst
+	$(CC) $(TEST_CFLAGS) -Wno-sign-compare -I. -c wp5lib.c -o tests/wp5lib_test.o
+	$(CC) $(TEST_CFLAGS) -I. -o tests/test_wp5lib tests/test_wp5lib.c tests/mock_wp5.c wp5dst.c tests/wp5lib_test.o
+	./tests/test_wp5lib
+	rm -f tests/test_wp5lib tests/wp5lib_test.o
