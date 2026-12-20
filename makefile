@@ -58,13 +58,22 @@ clean:
 	rm -f tests/test_dst tests/test_wp5lib tests/wp5lib_test.o
 
 # Host-side tests; do not require Raspberry Pi hardware or an I2C adapter.
-TEST_CFLAGS := -std=gnu11 -Wall -Wextra -Werror
+SANITIZE ?= 1
+TEST_BASE_CFLAGS := -std=gnu11 -Wall -Wextra -Werror
+ifeq ($(SANITIZE),1)
+TEST_SAN_FLAGS := -g -O1 -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize-recover=all
+TEST_CFLAGS := $(TEST_BASE_CFLAGS) $(TEST_SAN_FLAGS)
+TEST_LDFLAGS := -fsanitize=address,undefined
+else
+TEST_CFLAGS := $(TEST_BASE_CFLAGS)
+TEST_LDFLAGS :=
+endif
 
 test:
-	$(CC) $(TEST_CFLAGS) -I. -o tests/test_dst tests/test_dst.c wp5dst.c
+	$(CC) $(TEST_CFLAGS) -I. -o tests/test_dst tests/test_dst.c wp5dst.c $(TEST_LDFLAGS)
 	./tests/test_dst
 	rm -f tests/test_dst
 	$(CC) $(TEST_CFLAGS) -Wno-sign-compare -I. -c wp5lib.c -o tests/wp5lib_test.o
-	$(CC) $(TEST_CFLAGS) -I. -o tests/test_wp5lib tests/test_wp5lib.c tests/mock_wp5.c wp5dst.c tests/wp5lib_test.o
+	$(CC) $(TEST_CFLAGS) -I. -o tests/test_wp5lib tests/test_wp5lib.c tests/mock_wp5.c wp5dst.c tests/wp5lib_test.o $(TEST_LDFLAGS)
 	./tests/test_wp5lib
 	rm -f tests/test_wp5lib tests/wp5lib_test.o
