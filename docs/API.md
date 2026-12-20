@@ -92,7 +92,7 @@ Because the socket file mode is `0666`, every local user can connect and invoke 
 
 | Method | `params` | `result` |
 | :--- | :--- | :--- |
-| `daemon.ping` | `{}` | `{"version":"5.4.0","pid":123,"connected":true,"model":"Witty Pi 5","fw_version":"1.8"}` (`fw_version` may be `null`) |
+| `daemon.ping` | `{}` | `{"version":"5.4.0","pid":123,"connected":true,"model":"Witty Pi 5","fw_version":"1.8","ntp_synced":true,"last_rtc_sync_epoch":1797764400}` (`fw_version` and `last_rtc_sync_epoch` may be `null`) |
 | `status.get` | `{"fresh":bool}` (default `false`; returns cached 1 s snapshot unless `true`) | Full `Wp5StatusSnapshot` object (see example below) |
 | `rtc.get` | `{}` | `{"valid":bool,"rtc_time":{"year":2026,"month":12,"day":20,"hour":10,"minute":0,"second":0,"wday":0}}` |
 | `alarm.get` | `{}` | `{"startup":{"valid":bool,"day":int,"hour":int,"minute":int,"second":int},"shutdown":{...}}` |
@@ -171,7 +171,9 @@ echo '{"id":1,"method":"daemon.ping"}' | socat - UNIX-CONNECT:/run/wp5d/wp5d.soc
     "pid": 842,
     "connected": true,
     "model": "Witty Pi 5",
-    "fw_version": "1.8"
+    "fw_version": "1.8",
+    "ntp_synced": true,
+    "last_rtc_sync_epoch": 1797764400
   }
 }
 ```
@@ -247,4 +249,75 @@ echo '{"id":7,"method":"alarm.clear","params":{"which":"both"}}' \
 
 `wp5d --poweroff` and `wp5d --reboot`:
 1. First attempt `wp5rpc_notify_power()` over the configured socket path (`--socket` / `WP5D_SOCKET` / `/run/wp5d/wp5d.sock`) so a live `wp5d` serializes the `0x47 = 2|3` write cleanly.
-2. Only on a **transport error** (socket missing, refused, or daemon unavailable during late systemd shutdown), fall back automatically to direct I2C `i2c_set(-1, I2C_ADMIN_SHUTDOWN, 2|3)`.
+2. Only on a **transport error** (socket missing, refused, or daemon unavailable during late systemd shutdown), fall back automatically to direct I2C `i2c_set(-1, I2C_ADMIN_SHUTDOWN, 2|3)` (performing a best-effort `system_to_rtc()` first if NTP-synced).
+
+---
+
+## 7. `wp5d` NTP-Aware RTC Sync (Phase 3B)
+
+`wp5d` checks system clock synchronization with Linux `adjtimex()` (`rc >= 0 && rc != TIME_ERROR && (tx.status & STA_UNSYNC) == 0`) **and** verifies host year is in `2025..2099`.
+
+### Configuration Options
+
+| CLI Flag | Env Var | Default | Notes |
+| :--- | :--- | :--- | :--- |
+| `--rtc-sync-interval <sec>` | `WP5D_RTC_SYNC_INTERVAL` | `21600` (6 h) | `0` disables periodic drift checks |
+| `--rtc-drift-threshold <sec>` | `WP5D_RTC_DRIFT_THRESHOLD` | `2` | Must be `>= 1` |
+
+Precedence: CLI flag > env var > default. Failed `system_to_rtc()` writes or ambiguous DST/I/O windows apply a `60` s retry backoff (`WP5D_RTC_SYNC_RETRY_BACKOFF_MS`).
+
+### Lifecycle Policy
+- **Boot (`MODEL_UNKNOWN → connected`):**
+  - Valid RTC + NOT NTP-synced → `rtc_to_system()` (offline boot recovery).
+  - Valid RTC + NTP already synced → never clobbers NTP; compares UTC drift and calls `system_to_rtc()` if `|sys - rtc| >= threshold`.
+  - Invalid RTC + NTP synced → immediate `system_to_rtc()`.
+  - Invalid RTC + NOT NTP-synced → defers sync until NTP locks.
+- **Post-NTP catch-up:** Once `adjtimex()` reports synced, runs `system_to_rtc()` if RTC is invalid or drifted `>= threshold`.
+- **Periodic drift check:** Every `rtc_sync_interval` seconds while NTP-synced, reads RTC + `DST_APPLIED` (`0x35`) safely (skipping ±60 s around DST boundaries, mid-read flips, or ambiguous fall-back hours) and calls `system_to_rtc()` if drifted `>= threshold`.
+- **Shutdown / reboot:** Both `power.notify` and the direct-I2C `--poweroff`/`--reboot` fallback run a best-effort `system_to_rtc()` when NTP-synced before writing `0x47 = 2|3`. Failures log a warning and **never** block writing `0x47`.
+
+---
+
+## 8. `wp5ctl` Non-Interactive CLI (Phase 3B)
+
+`wp5ctl` is a scriptable C11 CLI communicating strictly over `wp5rpc` (zero direct I2C access).
+
+### Global Flags & Exit Codes
+- Flags (accepted before or after subcommand): `--socket <path>`, `--timeout <ms>` (default `5000` ms fast / `20000` ms slow ops), `--json`, `-h`/`--help`, `-V`/`--version`.
+- Exit codes: **`0`** success, **`1`** RPC/I/O/permission error (`[<CODE>] <message>` on `stderr`, or JSON error with `--json`), **`2`** invalid CLI arguments/usage.
+
+### Subcommands (All 21 RPC Methods)
+- `wp5ctl ping` → `daemon.ping`
+- `wp5ctl status [--fresh]` → `status.get`
+- `wp5ctl rtc get` → `rtc.get`
+- `wp5ctl rtc sync {to-rtc|to-sys|network}` → `rtc.sync`
+- `wp5ctl alarm get` → `alarm.get`
+- `wp5ctl alarm set {startup|shutdown} <day> <HH:MM:SS|hour min sec>` → `alarm.set`
+- `wp5ctl alarm clear {startup|shutdown|both}` → `alarm.clear`
+- `wp5ctl config get [<key>]` → `config.get`
+- `wp5ctl config set <key> <value>` → `config.set`
+- `wp5ctl dst get` → `dst.get`
+- `wp5ctl dst disable` → `dst.disable`
+- `wp5ctl dst set preset {cet|wet|eet|us}` → `dst.set`
+- `wp5ctl dst set custom --offset <1..127> --begin <spec> --end <spec> [--fixed-date]` → `dst.set`
+  - Week spec: `M:W:D:HH:MM` (`W`: `0`=last, `1..5`=nth; `D`: `0`=Sun..`6`=Sat)
+  - Fixed-date spec (`--fixed-date`): `M:DD:HH:MM`
+- `wp5ctl schedule list` → `schedule.list`
+- `wp5ctl schedule upload <local-path> [--name <remote-name>] [--activate]` → `schedule.upload` (+ `schedule.activate`)
+- `wp5ctl schedule activate <filename>` → `schedule.activate`
+- `wp5ctl schedule download <filename> [-o <path>]` → `schedule.download` (raw bytes to file or `stdout`)
+- `wp5ctl schedule delete <filename>` → `schedule.delete`
+- `wp5ctl schedule purge` → `schedule.purge`
+- `wp5ctl log download [<filename>] [-o <path>]` → `log.download` (defaults to `WittyPi5.log`)
+- `wp5ctl admin <op>` → `admin.exec` (validates against the 10 ops above)
+- `wp5ctl power notify {poweroff|reboot}` → `power.notify`
+
+### Examples
+```bash
+wp5ctl --json status --fresh | jq '.temperature_c, .vout_v'
+wp5ctl config set power_cut_delay 5
+wp5ctl alarm set startup 15 08:30:00
+wp5ctl dst set custom --offset 60 --begin 3:0:0:02:00 --end 10:0:0:03:00
+wp5ctl schedule upload ./night.wpi --activate
+wp5ctl log download -o ./WittyPi5.log
+```
