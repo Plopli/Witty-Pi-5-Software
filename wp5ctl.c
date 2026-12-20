@@ -437,6 +437,16 @@ static int cmd_status(const CtlOpts *opts, int argc, char **argv) {
         if (wp5_json_obj_get(res, rlen, "shutdown_alarm", &av, &avl)) {
             print_alarm_human(opts->out, "Shutdown alarm", av, avl);
         }
+        const char *ev = NULL; size_t evl = 0;
+        if (wp5_json_obj_get(res, rlen, "ext_telemetry", &ev, &evl) && wp5_json_is_object(ev, evl)) {
+            fprintf(opts->out, "Telemetry: 3v3=%s hw_wdt_reboot=%s vin_recoverable=%s usb_msc=%s failovers=%lld wdt_resets=%lld\n",
+                    json_bool_or(ev, evl, "rpi_3v3_present", false) ? "on" : "off",
+                    json_bool_or(ev, evl, "hw_watchdog_reboot", false) ? "yes" : "no",
+                    json_bool_or(ev, evl, "vin_recoverable", false) ? "yes" : "no",
+                    json_bool_or(ev, evl, "usb_msc_mounted", false) ? "yes" : "no",
+                    (long long)json_i64_or(ev, evl, "failover_count", 0),
+                    (long long)json_i64_or(ev, evl, "watchdog_resets", 0));
+        }
         free(model); free(fw); free(su); free(sd);
     }
     free(res);

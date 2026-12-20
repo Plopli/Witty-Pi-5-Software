@@ -196,10 +196,33 @@ int main(void) {
     free(out); free(err);
 
     mock_wp5_set_temperature_c(&m, 29.75f);
+    m.ext_status_flags = WP5_EXT_FLAG_RPI_3V3 | WP5_EXT_FLAG_HW_WDT_REBOOT;
+    m.ext_failover_count = 4;
+    m.ext_watchdog_resets = 2;
     char *a_stat_f[] = {"wp5ctl", "--socket", sock_path, "--json", "status", "--fresh"};
     assert(run_ctl(6, a_stat_f, &out, &err) == 0);
     assert(strstr(out, "29.750") != NULL);
+    assert(strstr(out, "\"failover_count\":4") != NULL);
+    assert(strstr(out, "\"watchdog_resets\":2") != NULL);
+    assert(strstr(out, "\"hw_watchdog_reboot\":true") != NULL);
     free(out); free(err);
+
+    char *a_stat_fh[] = {"wp5ctl", "--socket", sock_path, "status", "--fresh"};
+    assert(run_ctl(5, a_stat_fh, &out, &err) == 0);
+    assert(strstr(out, "Telemetry: 3v3=on hw_wdt_reboot=yes vin_recoverable=no usb_msc=no failovers=4 wdt_resets=2") != NULL);
+    free(out); free(err);
+
+    /* Stock v1.8 omits Telemetry line in human output and emits ext_telemetry:null in JSON */
+    mock_wp5_set_stock_v18(&m);
+    assert(run_ctl(5, a_stat_fh, &out, &err) == 0);
+    assert(strstr(out, "Telemetry:") == NULL);
+    free(out); free(err);
+    assert(run_ctl(6, a_stat_f, &out, &err) == 0);
+    assert(strstr(out, "\"ext_telemetry\":null") != NULL);
+    free(out); free(err);
+    m.ext_magic = WP5_EXT_MAGIC;
+    m.ext_caps = WP5_CAP_LOG_EXT | WP5_CAP_TRANSFER_EXT | WP5_CAP_TELEMETRY_EXT;
+    m.ext_burst_max = WP5_UPLOAD_BURST_MAX;
 
     /* 2. rtc get/sync, alarm get/set (both forms)/clear */
     char *a_rtc_g[] = {"wp5ctl", "--socket", sock_path, "rtc", "get"};

@@ -34,6 +34,7 @@ typedef struct {
 } Wp5PingResult;
 
 bool wp5rpc_parse_ping_json(const char *json, Wp5PingResult *out);
+bool wp5rpc_parse_status_ext_json(const char *json, Wp5StatusSnapshot *out);
 
 const char *wp5rpc_default_socket_path(void);
 

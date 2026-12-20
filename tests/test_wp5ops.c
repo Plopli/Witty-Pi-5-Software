@@ -66,6 +66,24 @@ static void test_status_snapshot(const char *lock_path) {
     assert(snap.shutdown_alarm.valid && snap.shutdown_alarm.day == 15 && snap.shutdown_alarm.minute == 30);
 
     assert(wp5_read_status(-1, NULL) == -EINVAL);
+
+    /* Extended telemetry populated on extended fw */
+    m.ext_status_flags = WP5_EXT_FLAG_RPI_3V3 | WP5_EXT_FLAG_HW_WDT_REBOOT | WP5_EXT_FLAG_USB_MSC_MOUNTED;
+    m.ext_failover_count = 3;
+    m.ext_watchdog_resets = 2;
+    assert(wp5_read_status(-1, &snap) == 0);
+    assert(snap.ext_caps == (WP5_CAP_LOG_EXT | WP5_CAP_TRANSFER_EXT | WP5_CAP_TELEMETRY_EXT));
+    assert(snap.ext_telemetry_valid);
+    assert(snap.rpi_3v3_present && snap.hw_watchdog_reboot && !snap.vin_recoverable && snap.usb_msc_mounted);
+    assert(snap.failover_count == 3 && snap.watchdog_resets == 2);
+
+    /* Stock v1.8 leaves ext_telemetry_valid false and fields zeroed */
+    mock_wp5_set_stock_v18(&m);
+    assert(wp5_read_status(-1, &snap) == 0);
+    assert(snap.ext_caps == 0 && !snap.ext_telemetry_valid);
+    assert(!snap.rpi_3v3_present && !snap.hw_watchdog_reboot && !snap.vin_recoverable && !snap.usb_msc_mounted);
+    assert(snap.failover_count == 0 && snap.watchdog_resets == 0);
+
     mock_wp5_uninstall();
 }
 
@@ -100,11 +118,49 @@ static void test_config_ops(const char *lock_path) {
     assert(wp5_config_set_key(-1, "voltage_confirm_count", &val) == -EINVAL);
     assert(wp5_config_get_key(-1, "no_such_key", &got) == -ENOENT);
 
-    /* get_all returns all 20 keys on HAT+ fw 1.8 */
+    /* get_all returns all 22 keys on HAT+ extended fw */
     Wp5ConfigEntry entries[32];
     size_t count = 0;
+    assert(wp5_config_key_count() == 22);
     assert(wp5_config_get_all(-1, entries, 32, &count) == 0);
     assert(count == wp5_config_key_count());
+
+    /* Extended power config keys: low_voltage_debounce (0..60) & early_power_cut (0..1) */
+    val = (Wp5ConfigValue){.type = WP5_CFG_INT, .int_val = 5};
+    assert(wp5_config_set_key(-1, "low_voltage_debounce", &val) == 0);
+    assert(wp5_config_get_key(-1, "low_voltage_debounce", &got) == 0 && got.int_val == 5);
+    val.int_val = 60;
+    assert(wp5_config_set_key(-1, "low_voltage_debounce", &val) == 0);
+    val.int_val = 0;
+    assert(wp5_config_set_key(-1, "low_voltage_debounce", &val) == 0);
+    val.int_val = -1;
+    assert(wp5_config_set_key(-1, "low_voltage_debounce", &val) == -EINVAL);
+    val.int_val = 61;
+    assert(wp5_config_set_key(-1, "low_voltage_debounce", &val) == -EINVAL);
+
+    val = (Wp5ConfigValue){.type = WP5_CFG_INT, .int_val = 1};
+    assert(wp5_config_set_key(-1, "early_power_cut", &val) == 0);
+    assert(wp5_config_get_key(-1, "early_power_cut", &got) == 0 && got.int_val == 1);
+    val.int_val = 0;
+    assert(wp5_config_set_key(-1, "early_power_cut", &val) == 0);
+    val.int_val = 2;
+    assert(wp5_config_set_key(-1, "early_power_cut", &val) == -EINVAL);
+
+    /* Stock v1.8 omits both extended keys from get_all and returns -ENOTSUP individually */
+    mock_wp5_set_stock_v18(&m);
+    assert(wp5_config_get_key(-1, "low_voltage_debounce", &got) == -ENOTSUP);
+    assert(wp5_config_get_key(-1, "early_power_cut", &got) == -ENOTSUP);
+    assert(wp5_config_set_key(-1, "low_voltage_debounce", &val) == -ENOTSUP);
+    assert(wp5_config_set_key(-1, "early_power_cut", &val) == -ENOTSUP);
+    assert(wp5_config_get_all(-1, entries, 32, &count) == 0);
+    assert(count == wp5_config_key_count() - 2);
+    for (size_t i = 0; i < count; ++i) {
+        assert(strcmp(entries[i].key, "low_voltage_debounce") != 0);
+        assert(strcmp(entries[i].key, "early_power_cut") != 0);
+    }
+    m.ext_magic = WP5_EXT_MAGIC;
+    m.ext_caps = WP5_CAP_LOG_EXT | WP5_CAP_TRANSFER_EXT | WP5_CAP_TELEMETRY_EXT;
+    m.ext_burst_max = WP5_UPLOAD_BURST_MAX;
 
     /* Mini model disables vin_hot_standby */
     mock_wp5_set_model(&m, FW_ID_WITTYPI_5_MINI);

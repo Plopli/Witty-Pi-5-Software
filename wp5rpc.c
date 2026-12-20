@@ -239,6 +239,44 @@ bool wp5rpc_parse_ping_json(const char *json, Wp5PingResult *out) {
     return true;
 }
 
+bool wp5rpc_parse_status_ext_json(const char *json, Wp5StatusSnapshot *out) {
+    if (!json || !out) return false;
+    size_t len = strlen(json);
+    if (!wp5_json_validate(json, len) || !wp5_json_is_object(json, len)) return false;
+    memset(out, 0, sizeof(*out));
+    const char *v = NULL; size_t vl = 0;
+    int64_t n = 0;
+    if (wp5_json_obj_get(json, len, "ext_caps", &v, &vl) && wp5_json_parse_int64(v, vl, &n) &&
+        n >= 0 && n <= 255) {
+        out->ext_caps = (uint8_t)n;
+    }
+    if (wp5_json_obj_get(json, len, "ext_telemetry", &v, &vl) && wp5_json_is_object(v, vl)) {
+        const char *tv = NULL; size_t tvl = 0;
+        out->ext_telemetry_valid = true;
+        if (wp5_json_obj_get(v, vl, "rpi_3v3_present", &tv, &tvl)) {
+            (void)wp5_json_parse_bool(tv, tvl, &out->rpi_3v3_present);
+        }
+        if (wp5_json_obj_get(v, vl, "hw_watchdog_reboot", &tv, &tvl)) {
+            (void)wp5_json_parse_bool(tv, tvl, &out->hw_watchdog_reboot);
+        }
+        if (wp5_json_obj_get(v, vl, "vin_recoverable", &tv, &tvl)) {
+            (void)wp5_json_parse_bool(tv, tvl, &out->vin_recoverable);
+        }
+        if (wp5_json_obj_get(v, vl, "usb_msc_mounted", &tv, &tvl)) {
+            (void)wp5_json_parse_bool(tv, tvl, &out->usb_msc_mounted);
+        }
+        if (wp5_json_obj_get(v, vl, "failover_count", &tv, &tvl) &&
+            wp5_json_parse_int64(tv, tvl, &n) && n >= 0 && n <= 255) {
+            out->failover_count = (uint8_t)n;
+        }
+        if (wp5_json_obj_get(v, vl, "watchdog_resets", &tv, &tvl) &&
+            wp5_json_parse_int64(tv, tvl, &n) && n >= 0 && n <= 255) {
+            out->watchdog_resets = (uint8_t)n;
+        }
+    }
+    return true;
+}
+
 int wp5rpc_ping(const char *socket_path, char **result_json_out, Wp5RpcError *err_out) {
     return wp5rpc_call(socket_path, "daemon.ping", "{}", WP5RPC_DEFAULT_TIMEOUT_MS, result_json_out, err_out);
 }

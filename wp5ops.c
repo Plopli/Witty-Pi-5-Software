@@ -14,26 +14,28 @@
 #define WP5_DOWNLOAD_CHUNK_MAX_RETRIES 3
 
 static const Wp5ConfigKeySpec g_config_keys[] = {
-    {"default_state",              I2C_CONF_DEFAULT_ON_DELAY,     WP5_CFG_INT,   false, 0, 0, false,    0, 255},
-    {"power_cut_delay",            I2C_CONF_POWER_CUT_DELAY,      WP5_CFG_INT,   false, 0, 0, false,    0, 255},
-    {"pulse_interval",             I2C_CONF_PULSE_INTERVAL,       WP5_CFG_INT,   false, 0, 0, false,    0, 255},
-    {"led_pulse_width",            I2C_CONF_BLINK_LED,            WP5_CFG_INT,   false, 0, 0, false,    0, 255},
-    {"dummy_load_width",           I2C_CONF_DUMMY_LOAD,           WP5_CFG_INT,   false, 0, 0, false,    0, 255},
-    {"adj_vusb",                   I2C_CONF_ADJ_VUSB,             WP5_CFG_INT,   true,  0, 0, false, -127, 127},
-    {"adj_vin",                    I2C_CONF_ADJ_VIN,              WP5_CFG_INT,   true,  0, 0, false, -127, 127},
-    {"adj_vout",                   I2C_CONF_ADJ_VOUT,             WP5_CFG_INT,   true,  0, 0, false, -127, 127},
-    {"adj_iout",                   I2C_CONF_ADJ_IOUT,             WP5_CFG_INT,   true,  0, 0, false, -127, 127},
-    {"ps_priority",                I2C_CONF_PS_PRIORITY,          WP5_CFG_INT,   false, 0, 0, false,    0,   1},
-    {"watchdog",                   I2C_CONF_WATCHDOG,             WP5_CFG_INT,   false, 0, 0, false,    0, 255},
-    {"log_to_file",                I2C_CONF_LOG_TO_FILE,          WP5_CFG_INT,   false, 0, 0, false,    0,   1},
-    {"low_voltage_threshold",      I2C_CONF_LOW_VOLTAGE,          WP5_CFG_FLOAT, false, 0, 0, false,    0, 250},
-    {"recovery_voltage_threshold", I2C_CONF_RECOVERY_VOLTAGE,     WP5_CFG_FLOAT, false, 0, 0, false,    0, 250},
-    {"over_temp_action",           I2C_CONF_OVER_TEMP_ACTION,     WP5_CFG_INT,   false, 0, 0, false,    0,   2},
-    {"over_temp_point",            I2C_CONF_OVER_TEMP_POINT,      WP5_CFG_INT,   true,  0, 0, false,  -30,  80},
-    {"below_temp_action",          I2C_CONF_BELOW_TEMP_ACTION,    WP5_CFG_INT,   false, 0, 0, false,    0,   2},
-    {"below_temp_point",           I2C_CONF_BELOW_TEMP_POINT,     WP5_CFG_INT,   true,  0, 0, false,  -30,  80},
-    {"vin_hot_standby",            I2C_CONF_VIN_HOT_STANDBY,      WP5_CFG_INT,   false, 1, 5, true,     0,   1},
-    {"voltage_confirm_count",      I2C_CONF_VOLTAGE_CONFIRM_COUNT,WP5_CFG_INT,   false, 1, 8, false,    0,   5},
+    {"default_state",              I2C_CONF_DEFAULT_ON_DELAY,      WP5_CFG_INT,   false, 0, 0, false,    0, 255, 0},
+    {"power_cut_delay",            I2C_CONF_POWER_CUT_DELAY,       WP5_CFG_INT,   false, 0, 0, false,    0, 255, 0},
+    {"pulse_interval",             I2C_CONF_PULSE_INTERVAL,        WP5_CFG_INT,   false, 0, 0, false,    0, 255, 0},
+    {"led_pulse_width",            I2C_CONF_BLINK_LED,             WP5_CFG_INT,   false, 0, 0, false,    0, 255, 0},
+    {"dummy_load_width",           I2C_CONF_DUMMY_LOAD,            WP5_CFG_INT,   false, 0, 0, false,    0, 255, 0},
+    {"adj_vusb",                   I2C_CONF_ADJ_VUSB,              WP5_CFG_INT,   true,  0, 0, false, -127, 127, 0},
+    {"adj_vin",                    I2C_CONF_ADJ_VIN,               WP5_CFG_INT,   true,  0, 0, false, -127, 127, 0},
+    {"adj_vout",                   I2C_CONF_ADJ_VOUT,              WP5_CFG_INT,   true,  0, 0, false, -127, 127, 0},
+    {"adj_iout",                   I2C_CONF_ADJ_IOUT,              WP5_CFG_INT,   true,  0, 0, false, -127, 127, 0},
+    {"ps_priority",                I2C_CONF_PS_PRIORITY,           WP5_CFG_INT,   false, 0, 0, false,    0,   1, 0},
+    {"watchdog",                   I2C_CONF_WATCHDOG,              WP5_CFG_INT,   false, 0, 0, false,    0, 255, 0},
+    {"log_to_file",                I2C_CONF_LOG_TO_FILE,           WP5_CFG_INT,   false, 0, 0, false,    0,   1, 0},
+    {"low_voltage_threshold",      I2C_CONF_LOW_VOLTAGE,           WP5_CFG_FLOAT, false, 0, 0, false,    0, 250, 0},
+    {"recovery_voltage_threshold", I2C_CONF_RECOVERY_VOLTAGE,      WP5_CFG_FLOAT, false, 0, 0, false,    0, 250, 0},
+    {"over_temp_action",           I2C_CONF_OVER_TEMP_ACTION,      WP5_CFG_INT,   false, 0, 0, false,    0,   2, 0},
+    {"over_temp_point",            I2C_CONF_OVER_TEMP_POINT,       WP5_CFG_INT,   true,  0, 0, false,  -30,  80, 0},
+    {"below_temp_action",          I2C_CONF_BELOW_TEMP_ACTION,     WP5_CFG_INT,   false, 0, 0, false,    0,   2, 0},
+    {"below_temp_point",           I2C_CONF_BELOW_TEMP_POINT,      WP5_CFG_INT,   true,  0, 0, false,  -30,  80, 0},
+    {"vin_hot_standby",            I2C_CONF_VIN_HOT_STANDBY,       WP5_CFG_INT,   false, 1, 5, true,     0,   1, 0},
+    {"voltage_confirm_count",      I2C_CONF_VOLTAGE_CONFIRM_COUNT, WP5_CFG_INT,   false, 1, 8, false,    0,   5, 0},
+    {"low_voltage_debounce",       I2C_CONF_LOW_VOLTAGE_DEBOUNCE,  WP5_CFG_INT,   false, 0, 0, false,    0,  60, WP5_CAP_TELEMETRY_EXT},
+    {"early_power_cut",            I2C_CONF_EARLY_POWER_CUT,       WP5_CFG_INT,   false, 0, 0, false,    0,   1, WP5_CAP_TELEMETRY_EXT},
 };
 
 static const size_t g_config_key_count = sizeof(g_config_keys) / sizeof(g_config_keys[0]);
@@ -186,6 +188,25 @@ int wp5_read_status(int dev, Wp5StatusSnapshot *out) {
     (void)read_alarm_regs(fd, I2C_CONF_ALARM1_SECOND, &out->startup_alarm);
     (void)read_alarm_regs(fd, I2C_CONF_ALARM2_SECOND, &out->shutdown_alarm);
 
+    uint8_t ext_caps = 0;
+    if (wp5_probe_ext_caps(fd, &ext_caps, NULL) == 0) {
+        out->ext_caps = ext_caps;
+        if ((ext_caps & WP5_CAP_TELEMETRY_EXT) != 0) {
+            int flags = i2c_get(fd, I2C_EXT_STATUS_FLAGS);
+            int failovers = i2c_get(fd, I2C_EXT_FAILOVER_COUNT);
+            int wdt_resets = i2c_get(fd, I2C_EXT_WATCHDOG_RESETS);
+            if (flags >= 0 && failovers >= 0 && wdt_resets >= 0) {
+                out->ext_telemetry_valid = true;
+                out->rpi_3v3_present = (flags & WP5_EXT_FLAG_RPI_3V3) != 0;
+                out->hw_watchdog_reboot = (flags & WP5_EXT_FLAG_HW_WDT_REBOOT) != 0;
+                out->vin_recoverable = (flags & WP5_EXT_FLAG_VIN_RECOVERABLE) != 0;
+                out->usb_msc_mounted = (flags & WP5_EXT_FLAG_USB_MSC_MOUNTED) != 0;
+                out->failover_count = (uint8_t)failovers;
+                out->watchdog_resets = (uint8_t)wdt_resets;
+            }
+        }
+    }
+
     unlock_file(lock_fd);
     if (need_close) {
         close_i2c_device(fd);
@@ -233,6 +254,16 @@ static int check_key_supported(int fd, const Wp5ConfigKeySpec *spec, int *model_
         }
         if (!fw_at_least(maj, min, spec->min_fw_major, spec->min_fw_minor)) {
             return -ENOSYS;
+        }
+    }
+    if (spec->required_ext_cap != 0) {
+        uint8_t caps = 0;
+        int rc = wp5_probe_ext_caps(fd, &caps, NULL);
+        if (rc < 0) {
+            return rc;
+        }
+        if ((caps & spec->required_ext_cap) == 0) {
+            return -ENOTSUP;
         }
     }
     return 0;
@@ -370,7 +401,7 @@ int wp5_config_get_all(int dev, Wp5ConfigEntry *entries, size_t max_entries, siz
     for (size_t i = 0; i < g_config_key_count; ++i) {
         const Wp5ConfigKeySpec *spec = &g_config_keys[i];
         int sup = check_key_supported(fd, spec, NULL);
-        if (sup == -ENOSYS) {
+        if (sup == -ENOSYS || sup == -ENOTSUP) {
             continue;
         }
         if (sup < 0) {

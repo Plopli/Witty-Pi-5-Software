@@ -423,6 +423,19 @@ static void append_status(Wp5JsonBuf *out, const Wp5StatusSnapshot *s) {
     else wp5_json_append_null(out);
     wp5_json_append_cstr(out, ",\"startup_alarm\":"); append_alarm(out, &s->startup_alarm);
     wp5_json_append_cstr(out, ",\"shutdown_alarm\":"); append_alarm(out, &s->shutdown_alarm);
+    wp5_json_append_cstr(out, ",\"ext_caps\":"); wp5_json_append_int(out, s->ext_caps);
+    wp5_json_append_cstr(out, ",\"ext_telemetry\":");
+    if (s->ext_telemetry_valid) {
+        wp5_json_append_cstr(out, "{\"rpi_3v3_present\":"); wp5_json_append_bool(out, s->rpi_3v3_present);
+        wp5_json_append_cstr(out, ",\"hw_watchdog_reboot\":"); wp5_json_append_bool(out, s->hw_watchdog_reboot);
+        wp5_json_append_cstr(out, ",\"vin_recoverable\":"); wp5_json_append_bool(out, s->vin_recoverable);
+        wp5_json_append_cstr(out, ",\"usb_msc_mounted\":"); wp5_json_append_bool(out, s->usb_msc_mounted);
+        wp5_json_append_cstr(out, ",\"failover_count\":"); wp5_json_append_int(out, s->failover_count);
+        wp5_json_append_cstr(out, ",\"watchdog_resets\":"); wp5_json_append_int(out, s->watchdog_resets);
+        wp5_json_append_cstr(out, "}");
+    } else {
+        wp5_json_append_null(out);
+    }
     wp5_json_append_cstr(out, "}");
 }
 
@@ -450,6 +463,14 @@ static bool parse_dst_spec_obj(const char *obj, size_t len, bool fixed, Wp5DstTi
 }
 
 static void build_err_from_rc(Wp5JsonBuf *out, const char *id_raw, size_t id_len, int rc, const char *msg) {
+    if (rc == -ENOTSUP) {
+        wp5_proto_build_error(out, id_raw, id_len, wp5_proto_errno_code(rc), "Extended firmware capability not supported");
+        return;
+    }
+    if (rc == -ENOSYS) {
+        wp5_proto_build_error(out, id_raw, id_len, wp5_proto_errno_code(rc), "Not supported by device or firmware");
+        return;
+    }
     wp5_proto_build_error(out, id_raw, id_len, wp5_proto_errno_code(rc), msg);
 }
 

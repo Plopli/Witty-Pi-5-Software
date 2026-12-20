@@ -624,11 +624,59 @@ static void test_log_ext_rpc_and_stock_v18_fallback(const char *sock_path, const
     assert(dl_len == 1024 && memcmp(dl, big_log + (10000 - 1024), 1024) == 0);
     free(dl);
 
-    /* Stock v1.8 returns ENOSYS */
+    /* Extended telemetry in status.get + extended power config keys */
+    m.ext_status_flags = WP5_EXT_FLAG_RPI_3V3 | WP5_EXT_FLAG_VIN_RECOVERABLE;
+    m.ext_failover_count = 7;
+    m.ext_watchdog_resets = 1;
+    char *stat_json = NULL;
+    assert(wp5rpc_get_status(sock_path, true, &stat_json, &err) == 0);
+    Wp5StatusSnapshot ext_snap;
+    assert(wp5rpc_parse_status_ext_json(stat_json, &ext_snap));
+    assert(ext_snap.ext_caps == (WP5_CAP_LOG_EXT | WP5_CAP_TRANSFER_EXT | WP5_CAP_TELEMETRY_EXT));
+    assert(ext_snap.ext_telemetry_valid);
+    assert(ext_snap.rpi_3v3_present && !ext_snap.hw_watchdog_reboot && ext_snap.vin_recoverable && !ext_snap.usb_msc_mounted);
+    assert(ext_snap.failover_count == 7 && ext_snap.watchdog_resets == 1);
+    free(stat_json);
+
+    Wp5ConfigValue cv = {.type = WP5_CFG_INT, .int_val = 4};
+    assert(wp5rpc_set_config(sock_path, "low_voltage_debounce", &cv, &err) == 0);
+    cv.int_val = 1;
+    assert(wp5rpc_set_config(sock_path, "early_power_cut", &cv, &err) == 0);
+    cv.int_val = 61;
+    assert(wp5rpc_set_config(sock_path, "low_voltage_debounce", &cv, &err) == -EINVAL);
+    cv.int_val = -1;
+    assert(wp5rpc_set_config(sock_path, "low_voltage_debounce", &cv, &err) == -EINVAL);
+    cv.int_val = 2;
+    assert(wp5rpc_set_config(sock_path, "early_power_cut", &cv, &err) == -EINVAL);
+
+    /* Missing ext_telemetry in older daemon JSON parses as invalid */
+    assert(wp5rpc_parse_status_ext_json("{\"model\":\"Witty Pi 5\"}", &ext_snap));
+    assert(ext_snap.ext_caps == 0 && !ext_snap.ext_telemetry_valid);
+
+    /* Stock v1.8 returns ENOSYS for log ext & power ext config, and ext_telemetry: null */
     mock_wp5_set_stock_v18(&m);
     assert(wp5rpc_ping(sock_path, &ping_json, &err) == 0);
     assert(wp5rpc_parse_ping_json(ping_json, &pr) && pr.ext_caps == 0);
     free(ping_json);
+
+    assert(wp5rpc_get_status(sock_path, true, &stat_json, &err) == 0);
+    assert(strstr(stat_json, "\"ext_telemetry\":null") != NULL);
+    assert(wp5rpc_parse_status_ext_json(stat_json, &ext_snap));
+    assert(ext_snap.ext_caps == 0 && !ext_snap.ext_telemetry_valid);
+    free(stat_json);
+
+    cv.int_val = 3;
+    assert(wp5rpc_set_config(sock_path, "low_voltage_debounce", &cv, &err) == -ENOSYS);
+    assert(strcmp(err.code, "ENOSYS") == 0);
+    assert(wp5rpc_set_config(sock_path, "early_power_cut", &cv, &err) == -ENOSYS);
+    assert(strcmp(err.code, "ENOSYS") == 0);
+    char *cfg_json = NULL;
+    assert(wp5rpc_get_config(sock_path, "low_voltage_debounce", &cfg_json, &err) == -ENOSYS);
+    assert(wp5rpc_get_config(sock_path, "early_power_cut", &cfg_json, &err) == -ENOSYS);
+    assert(wp5rpc_get_config(sock_path, NULL, &cfg_json, &err) == 0);
+    assert(strstr(cfg_json, "low_voltage_debounce") == NULL);
+    assert(strstr(cfg_json, "early_power_cut") == NULL);
+    free(cfg_json);
 
     assert(wp5rpc_log_live(sock_path, &dl, &dl_len, &err) == -ENOSYS);
     assert(strcmp(err.code, "ENOSYS") == 0);

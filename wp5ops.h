@@ -43,6 +43,14 @@ typedef struct {
     bool dst_applied;
     Wp5AlarmState startup_alarm;
     Wp5AlarmState shutdown_alarm;
+    uint8_t ext_caps;
+    bool ext_telemetry_valid;
+    bool rpi_3v3_present;
+    bool hw_watchdog_reboot;
+    bool vin_recoverable;
+    bool usb_msc_mounted;
+    uint8_t failover_count;
+    uint8_t watchdog_resets;
 } Wp5StatusSnapshot;
 
 typedef enum {
@@ -66,6 +74,7 @@ typedef struct {
     bool disallow_mini;
     int min_int;
     int max_int;
+    uint8_t required_ext_cap;
 } Wp5ConfigKeySpec;
 
 typedef struct {
