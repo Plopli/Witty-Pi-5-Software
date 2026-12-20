@@ -90,6 +90,7 @@ static void test_poweroff_and_reboot_preserve_daemon(const char *lock_path, cons
     install_mock_with_tracking(&m, &dt, lock_path);
     Wp5dConfig cfg = {
         .pid_file = pid_path,
+        .disable_socket = true,
         .poll_sleep_fn = test_sleep_fn,
         .shutdown_fn = test_shutdown_fn,
         .ctx = &dt,
@@ -138,6 +139,7 @@ static void test_signal_cleanup(const char *lock_path, const char *pid_path, int
 
     Wp5dConfig cfg = {
         .pid_file = pid_path,
+        .disable_socket = true,
         .poll_sleep_fn = test_sleep_fn,
         .shutdown_fn = test_shutdown_fn,
         .ctx = &dt,
@@ -171,6 +173,7 @@ static void test_boot_rtc_sync_and_fd_reuse(const char *lock_path, const char *p
 
     Wp5dConfig cfg = {
         .pid_file = pid_path,
+        .disable_socket = true,
         .poll_sleep_fn = test_sleep_fn,
         .shutdown_fn = test_shutdown_fn,
         .ctx = &dt,
@@ -221,6 +224,7 @@ static void test_shutdown_handshake(const char *lock_path, const char *pid_path)
 
     Wp5dConfig cfg = {
         .pid_file = pid_path,
+        .disable_socket = true,
         .poll_sleep_fn = test_sleep_fn,
         .shutdown_fn = test_shutdown_fn,
         .ctx = &dt,
