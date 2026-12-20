@@ -186,9 +186,9 @@ static void test_file_and_admin_ops(const char *lock_path) {
     assert(dl_len == strlen(log_data) && memcmp(dl, log_data, dl_len) == 0);
     free(dl);
 
-    /* Mid-stream download corruption must fail with -EIO and reset status away from OK */
+    /* Persistent mid-stream download corruption must fail with -EIO after retries and reset status away from OK */
     m.glitch_read_reg = I2C_ADMIN_DOWNLOAD;
-    m.glitch_read_count = 1;
+    m.glitch_read_count = 100;
     m.glitch_read_value = 0xFF;
     status = ADMIN_STATUS_OK;
     assert(wp5_download_remote_buffer(-1, DIRECTORY_LOG, "WittyPi5.log", &dl, &dl_len, 4096, &status) == -EIO);
@@ -255,6 +255,77 @@ static void test_log_ext_ops(const char *lock_path) {
     mock_wp5_uninstall();
 }
 
+static void test_resend_and_burst_upload_with_stock_fallback(const char *lock_path) {
+    MockWp5 m;
+    mock_wp5_init(&m);
+    m.lock_file_path = lock_path;
+    m.download_chunk_size = 16;
+    mock_wp5_install(&m);
+    set_log_mode(LOG_NONE);
+
+    const char *script = "BEGIN 2026-01-01 00:00:00\nON M5\nOFF M10\nON M15\nOFF M20\n";
+    size_t slen = strlen(script);
+    uint8_t status = ADMIN_STATUS_UNKNOWN;
+
+    /* Extended firmware: upload uses 0x4F bursts, zero legacy 0x43 writes */
+    m.burst_writes = 0;
+    m.reg_writes[I2C_ADMIN_UPLOAD] = 0;
+    assert(wp5_upload_schedule_buffer(-1, "burst.wpi", (const uint8_t *)script, slen, &status) == 0);
+    assert(m.burst_writes > 0);
+    assert(m.reg_writes[I2C_ADMIN_UPLOAD] == 0);
+    const MockWp5File *bf = mock_wp5_find_file(&m, "burst.wpi");
+    assert(bf != NULL && bf->size == slen && memcmp(bf->data, script, slen) == 0);
+
+    /* Extended firmware: 2 transient CRC faults on chunk 1 recover transparently via 0xA964 */
+    uint8_t *dl = NULL; size_t dl_len = 0;
+    m.download_resend_count = 0;
+    m.fault_dl_chunk_index = 1;
+    m.fault_dl_remaining = 2;
+    m.fault_dl_nack = false;
+    assert(wp5_download_remote_buffer(-1, DIRECTORY_SCHEDULE, "burst.wpi", &dl, &dl_len, 4096, &status) == 0);
+    assert(m.download_resend_count == 2);
+    assert(dl_len == slen && memcmp(dl, script, slen) == 0);
+    free(dl);
+
+    /* Extended firmware: 1 transient NACK fault on chunk 0 recovers via 0xA964 */
+    m.download_resend_count = 0;
+    m.fault_dl_chunk_index = 0;
+    m.fault_dl_remaining = 1;
+    m.fault_dl_nack = true;
+    assert(wp5_download_remote_buffer(-1, DIRECTORY_SCHEDULE, "burst.wpi", &dl, &dl_len, 4096, &status) == 0);
+    assert(m.download_resend_count == 1);
+    assert(dl_len == slen && memcmp(dl, script, slen) == 0);
+    free(dl);
+
+    /* Extended firmware: 4 consecutive faults exceed max retries (3) -> -EIO */
+    m.download_resend_count = 0;
+    m.fault_dl_chunk_index = 0;
+    m.fault_dl_remaining = 4;
+    m.fault_dl_nack = false;
+    assert(wp5_download_remote_buffer(-1, DIRECTORY_SCHEDULE, "burst.wpi", &dl, &dl_len, 4096, &status) == -EIO);
+    assert(m.download_resend_count == 3);
+
+    /* Stock v1.8: upload falls back to legacy 0x43, zero bursts */
+    mock_wp5_set_stock_v18(&m);
+    m.burst_writes = 0;
+    m.reg_writes[I2C_ADMIN_UPLOAD] = 0;
+    assert(wp5_upload_schedule_buffer(-1, "legacy.wpi", (const uint8_t *)script, slen, &status) == 0);
+    assert(m.burst_writes == 0);
+    assert(m.reg_writes[I2C_ADMIN_UPLOAD] > 0);
+    const MockWp5File *lf = mock_wp5_find_file(&m, "legacy.wpi");
+    assert(lf != NULL && lf->size == slen && memcmp(lf->data, script, slen) == 0);
+
+    /* Stock v1.8: 1 chunk fault fails immediately without sending 0xA964 */
+    m.download_resend_count = 0;
+    m.fault_dl_chunk_index = 0;
+    m.fault_dl_remaining = 1;
+    m.fault_dl_nack = false;
+    assert(wp5_download_remote_buffer(-1, DIRECTORY_SCHEDULE, "legacy.wpi", &dl, &dl_len, 4096, &status) == -EIO);
+    assert(m.download_resend_count == 0);
+
+    mock_wp5_uninstall();
+}
+
 int main(void) {
     char lock_path[64];
     make_lock_path(lock_path, sizeof(lock_path));
@@ -263,6 +334,7 @@ int main(void) {
     test_config_ops(lock_path);
     test_file_and_admin_ops(lock_path);
     test_log_ext_ops(lock_path);
+    test_resend_and_burst_upload_with_stock_fallback(lock_path);
 
     unlink(lock_path);
     puts("All wp5ops unit tests passed");

@@ -312,6 +312,18 @@ static uint8_t execute_admin_command(MockWp5 *m, uint16_t psw_cmd) {
             return ADMIN_STATUS_OK;
         }
 
+        case I2C_ADMIN_PWD_CMD_DOWNLOAD_RESEND: {
+            if (m->ext_magic != WP5_EXT_MAGIC || (m->ext_caps & WP5_CAP_TRANSFER_EXT) == 0) {
+                return ADMIN_STATUS_INVALID_PACKET;
+            }
+            if (!m->active_dl_has_staged_chunk || m->download_len == 0) {
+                return ADMIN_STATUS_INVALID_PACKET;
+            }
+            m->download_pos = 0;
+            m->download_resend_count++;
+            return ADMIN_STATUS_OK;
+        }
+
         case I2C_ADMIN_PWD_CMD_FILE_DELETE: {
             if (m->regs[I2C_ADMIN_DIR] != DIRECTORY_SCHEDULE) {
                 return ADMIN_STATUS_INVALID_DIRECTORY;
@@ -392,6 +404,18 @@ static bool mock_read_reg(void *ctx, int i2c_dev, uint8_t reg, uint8_t *value, i
 
     /* Admin download stream */
     if (reg == I2C_ADMIN_DOWNLOAD) {
+        if (m->fault_dl_chunk_index == m->active_dl_chunk_num &&
+            m->fault_dl_remaining > 0 &&
+            m->download_pos == 6 &&
+            m->download_pos < m->download_len) {
+            m->fault_dl_remaining--;
+            if (m->fault_dl_nack) {
+                if (err_out) *err_out = ENXIO;
+                return false;
+            }
+            *value = (uint8_t)(m->download_buf[m->download_pos++] ^ 0xFFu);
+            return true;
+        }
         if (m->download_pos < m->download_len) {
             *value = m->download_buf[m->download_pos++];
         } else {

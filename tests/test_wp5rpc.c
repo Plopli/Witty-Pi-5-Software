@@ -283,9 +283,9 @@ static void test_full_rpc_lifecycle(const char *sock_path, const char *pid_path,
     assert(dl_len == strlen(log_data) && memcmp(dl, log_data, dl_len) == 0);
     free(dl);
 
-    /* Mid-stream corruption during log.download returns EIO with descriptive non-"OK" message */
+    /* Persistent mid-stream corruption during log.download returns EIO with descriptive non-"OK" message */
     m.glitch_read_reg = I2C_ADMIN_DOWNLOAD;
-    m.glitch_read_count = 1;
+    m.glitch_read_count = 100;
     m.glitch_read_value = 0xFF;
     assert(wp5rpc_download_log(sock_path, NULL, &dl, &dl_len, &err) == -EIO);
     assert(strcmp(err.code, "EIO") == 0);
@@ -612,6 +612,17 @@ static void test_log_ext_rpc_and_stock_v18_fallback(const char *sock_path, const
     ac.next_cred = (Wp5PeerCred){.pid = 1, .uid = 0, .gid = 0};
     assert(wp5rpc_log_truncate(sock_path, &err) == 0);
     assert(mock_wp5_find_file_in_dir(&m, DIRECTORY_LOG, "WittyPi5.log")->size == 0);
+
+    /* Transient chunk CRC fault during log.tail recovers cleanly via 0xA964 */
+    assert(mock_wp5_add_ext_file_in_dir(&m, DIRECTORY_LOG, "WittyPi5.log", big_log, 10000, false));
+    m.download_resend_count = 0;
+    m.fault_dl_chunk_index = 0;
+    m.fault_dl_remaining = 1;
+    m.fault_dl_nack = false;
+    assert(wp5rpc_log_tail(sock_path, 1, &dl, &dl_len, &err) == 0);
+    assert(m.download_resend_count == 1);
+    assert(dl_len == 1024 && memcmp(dl, big_log + (10000 - 1024), 1024) == 0);
+    free(dl);
 
     /* Stock v1.8 returns ENOSYS */
     mock_wp5_set_stock_v18(&m);

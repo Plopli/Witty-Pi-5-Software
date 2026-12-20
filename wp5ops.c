@@ -11,6 +11,7 @@
 #define OPS_LIST_BUF_SIZE   8192
 #define OPS_MAX_LIST_FILES  128
 #define OPS_MAX_CHUNK_BYTES 4000
+#define WP5_DOWNLOAD_CHUNK_MAX_RETRIES 3
 
 static const Wp5ConfigKeySpec g_config_keys[] = {
     {"default_state",              I2C_CONF_DEFAULT_ON_DELAY,     WP5_CFG_INT,   false, 0, 0, false,    0, 255},
@@ -661,10 +662,32 @@ int wp5_upload_schedule_buffer(int dev, const char *filename,
 
     int rc = 0;
     uint8_t status = ADMIN_STATUS_UNKNOWN;
-    if (!i2c_set(fd, I2C_ADMIN_DIR, DIRECTORY_SCHEDULE) ||
-        i2c_write_stream_util(fd, I2C_ADMIN_UPLOAD, packet, (int)plen, PACKET_END) != (int)plen) {
+    uint8_t caps = 0;
+    uint8_t burst_max = 0;
+    if (wp5_probe_ext_caps(fd, &caps, &burst_max) != 0) {
         rc = -EIO;
         goto done;
+    }
+    if (!i2c_set(fd, I2C_ADMIN_DIR, DIRECTORY_SCHEDULE)) {
+        rc = -EIO;
+        goto done;
+    }
+    if ((caps & WP5_CAP_TRANSFER_EXT) != 0 && burst_max > 0) {
+        size_t off = 0;
+        while (off < plen) {
+            size_t rem = plen - off;
+            uint8_t chunk = (uint8_t)(rem > burst_max ? burst_max : rem);
+            if (i2c_write_upload_burst(fd, packet + off, chunk) != 0) {
+                rc = -EIO;
+                goto done;
+            }
+            off += chunk;
+        }
+    } else {
+        if (i2c_write_stream_util(fd, I2C_ADMIN_UPLOAD, packet, (int)plen, PACKET_END) != (int)plen) {
+            rc = -EIO;
+            goto done;
+        }
     }
     if (!run_admin_command_wait(I2C_ADMIN_PWD_CMD_FILE_UPLOAD, &status)) {
         rc = (status == ADMIN_STATUS_BUSY) ? -ETIMEDOUT : -EIO;
@@ -738,12 +761,14 @@ static bool read_stream_exact(int fd, uint8_t *buf, size_t len) {
     return true;
 }
 
-static int download_chunked_stream(int fd, uint8_t **data_out, size_t *len_out,
+static int download_chunked_stream(int fd, uint8_t ext_caps,
+                                   uint8_t **data_out, size_t *len_out,
                                    size_t max_bytes, uint8_t *status_inout) {
     int rc = 0;
     uint8_t status = status_inout ? *status_inout : ADMIN_STATUS_UNKNOWN;
     uint8_t *out_buf = NULL;
     size_t out_len = 0;
+    bool can_resend = (ext_caps & WP5_CAP_TRANSFER_EXT) != 0;
 
     if (max_bytes == 0) {
         max_bytes = WP5_OPS_MAX_DOWNLOAD_BYTES;
@@ -751,44 +776,62 @@ static int download_chunked_stream(int fd, uint8_t **data_out, size_t *len_out,
 
     while (true) {
         uint8_t header[6];
-        if (!read_stream_exact(fd, header, sizeof(header))) {
-            rc = -EIO;
-            break;
-        }
-        if (header[0] != PACKET_BEGIN || header[5] != PACKET_DELIMITER) {
-            rc = -EIO;
-            break;
-        }
+        uint8_t tail[OPS_MAX_CHUNK_BYTES + 4];
         int chunk_len = 0;
-        for (int i = 1; i <= 4; ++i) {
-            int nib = parse_hex_nibble(header[i]);
-            if (nib < 0) {
-                chunk_len = -1;
+        bool chunk_ok = false;
+
+        for (int attempt = 0; ; ++attempt) {
+            chunk_ok = false;
+            chunk_len = 0;
+
+            if (read_stream_exact(fd, header, sizeof(header)) &&
+                header[0] == PACKET_BEGIN && header[5] == PACKET_DELIMITER) {
+                for (int i = 1; i <= 4; ++i) {
+                    int nib = parse_hex_nibble(header[i]);
+                    if (nib < 0) {
+                        chunk_len = -1;
+                        break;
+                    }
+                    chunk_len = (chunk_len << 4) | nib;
+                }
+                if (chunk_len >= 0 && chunk_len <= OPS_MAX_CHUNK_BYTES &&
+                    read_stream_exact(fd, tail, (size_t)chunk_len + 4) &&
+                    tail[chunk_len] == PACKET_DELIMITER &&
+                    tail[chunk_len + 3] == PACKET_END) {
+                    int hi = parse_hex_nibble(tail[chunk_len + 1]);
+                    int lo = parse_hex_nibble(tail[chunk_len + 2]);
+                    uint8_t full[OPS_MAX_CHUNK_BYTES + 10];
+                    memcpy(full, header, 6);
+                    memcpy(full + 6, tail, (size_t)chunk_len + 4);
+                    if (hi >= 0 && lo >= 0 &&
+                        (uint8_t)((hi << 4) | lo) == calculate_crc8(full, (size_t)chunk_len + 7)) {
+                        chunk_ok = true;
+                    }
+                }
+            }
+
+            if (chunk_ok) {
                 break;
             }
-            chunk_len = (chunk_len << 4) | nib;
-        }
-        if (chunk_len < 0 || chunk_len > OPS_MAX_CHUNK_BYTES) {
-            rc = -EIO;
-            break;
+            if (!can_resend || attempt >= WP5_DOWNLOAD_CHUNK_MAX_RETRIES) {
+                rc = -EIO;
+                break;
+            }
+
+            uint8_t resend_status = ADMIN_STATUS_UNKNOWN;
+            if (!run_admin_command_wait(I2C_ADMIN_PWD_CMD_DOWNLOAD_RESEND, &resend_status)) {
+                status = resend_status;
+                rc = (resend_status == ADMIN_STATUS_BUSY) ? -ETIMEDOUT : -EIO;
+                break;
+            }
+            if (resend_status != ADMIN_STATUS_OK) {
+                status = resend_status;
+                rc = map_admin_status_errno(resend_status);
+                break;
+            }
         }
 
-        uint8_t tail[OPS_MAX_CHUNK_BYTES + 4];
-        if (!read_stream_exact(fd, tail, (size_t)chunk_len + 4)) {
-            rc = -EIO;
-            break;
-        }
-        if (tail[chunk_len] != PACKET_DELIMITER || tail[chunk_len + 3] != PACKET_END) {
-            rc = -EIO;
-            break;
-        }
-        int hi = parse_hex_nibble(tail[chunk_len + 1]);
-        int lo = parse_hex_nibble(tail[chunk_len + 2]);
-        uint8_t full[OPS_MAX_CHUNK_BYTES + 10];
-        memcpy(full, header, 6);
-        memcpy(full + 6, tail, (size_t)chunk_len + 4);
-        if (hi < 0 || lo < 0 || (uint8_t)((hi << 4) | lo) != calculate_crc8(full, (size_t)chunk_len + 7)) {
-            rc = -EIO;
+        if (!chunk_ok) {
             break;
         }
 
@@ -870,6 +913,11 @@ int wp5_download_remote_buffer(int dev, uint8_t dir, const char *filename,
 
     int rc = 0;
     uint8_t status = ADMIN_STATUS_UNKNOWN;
+    uint8_t caps = 0;
+    rc = wp5_probe_ext_caps(fd, &caps, NULL);
+    if (rc != 0) {
+        goto done;
+    }
 
     if (!i2c_set(fd, I2C_ADMIN_DIR, dir) ||
         i2c_write_stream_util(fd, I2C_ADMIN_UPLOAD, packet, (int)plen, PACKET_END) != (int)plen) {
@@ -885,7 +933,7 @@ int wp5_download_remote_buffer(int dev, uint8_t dir, const char *filename,
         goto done;
     }
 
-    rc = download_chunked_stream(fd, data_out, len_out, max_bytes, &status);
+    rc = download_chunked_stream(fd, caps, data_out, len_out, max_bytes, &status);
 
 done:
     if (rc != 0 && status == ADMIN_STATUS_OK) {
@@ -940,7 +988,7 @@ int wp5_download_ram_log(int dev, uint8_t **data_out, size_t *len_out,
         goto done;
     }
 
-    rc = download_chunked_stream(fd, data_out, len_out, WP5_OPS_MAX_DOWNLOAD_BYTES, &status);
+    rc = download_chunked_stream(fd, caps, data_out, len_out, WP5_OPS_MAX_DOWNLOAD_BYTES, &status);
 
 done:
     if (rc != 0 && status == ADMIN_STATUS_OK) {
@@ -997,7 +1045,7 @@ int wp5_download_log_tail(int dev, uint8_t tail_kb, uint8_t **data_out,
         goto done;
     }
 
-    rc = download_chunked_stream(fd, data_out, len_out, WP5_OPS_MAX_DOWNLOAD_BYTES, &status);
+    rc = download_chunked_stream(fd, caps, data_out, len_out, WP5_OPS_MAX_DOWNLOAD_BYTES, &status);
 
 done:
     if (rc != 0 && status == ADMIN_STATUS_OK) {
