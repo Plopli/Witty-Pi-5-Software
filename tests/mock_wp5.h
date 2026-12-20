@@ -17,6 +17,7 @@
 typedef struct {
     bool used;
     bool active;
+    uint8_t dir;
     char name[MOCK_WP5_MAX_NAME_LEN];
     uint8_t data[MOCK_WP5_MAX_FILE_SIZE];
     size_t size;
@@ -104,7 +105,9 @@ void mock_wp5_set_adc(MockWp5 *m, uint8_t msb_reg, uint16_t raw_mv_or_ma);
 void mock_wp5_set_temperature_c(MockWp5 *m, float celsius);
 void mock_wp5_set_rtc_from_tm(MockWp5 *m, const struct tm *local);
 bool mock_wp5_add_file(MockWp5 *m, const char *name, const uint8_t *data, size_t size, bool active);
+bool mock_wp5_add_file_in_dir(MockWp5 *m, uint8_t dir, const char *name, const uint8_t *data, size_t size, bool active);
 const MockWp5File *mock_wp5_find_file(const MockWp5 *m, const char *name);
+const MockWp5File *mock_wp5_find_file_in_dir(const MockWp5 *m, uint8_t dir, const char *name);
 
 void mock_wp5_install(MockWp5 *m);
 void mock_wp5_uninstall(void);

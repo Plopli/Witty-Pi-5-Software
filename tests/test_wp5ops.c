@@ -1,0 +1,203 @@
+#define _GNU_SOURCE
+#include <assert.h>
+#include <errno.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+
+#include "tests/mock_wp5.h"
+#include "wp5ops.h"
+
+static bool approx_eq(float a, float b, float eps) {
+    float d = a - b;
+    return (d < 0.0f ? -d : d) <= eps;
+}
+
+static void make_lock_path(char *buf, size_t size) {
+    snprintf(buf, size, "/tmp/wp5ops_lock_XXXXXX");
+    int fd = mkstemp(buf);
+    assert(fd >= 0);
+    close(fd);
+}
+
+static void test_status_snapshot(const char *lock_path) {
+    MockWp5 m;
+    mock_wp5_init(&m);
+    m.lock_file_path = lock_path;
+    mock_wp5_set_model(&m, FW_ID_WITTYPI_5);
+    mock_wp5_set_fw_version(&m, 1, 8);
+    mock_wp5_set_temperature_c(&m, 26.25f);
+    mock_wp5_set_adc(&m, I2C_VUSB_MV_MSB, 5025);
+    mock_wp5_set_adc(&m, I2C_VIN_MV_MSB, 12100);
+    mock_wp5_set_adc(&m, I2C_VOUT_MV_MSB, 5100);
+    mock_wp5_set_adc(&m, I2C_IOUT_MA_MSB, 980);
+    m.regs[I2C_POWER_MODE] = POWER_VIA_VIN;
+    m.regs[I2C_RPI_STATE] = 2;
+    m.regs[I2C_ACTION_REASON] = (ACTION_REASON_BUTTON_CLICK << 4) | ACTION_REASON_ALARM2;
+    m.regs[I2C_MISC] = 0x01;
+    struct tm t = {.tm_year = 2026 - 1900, .tm_mon = 6, .tm_mday = 15,
+                   .tm_hour = 10, .tm_min = 20, .tm_sec = 30, .tm_wday = 3};
+    mock_wp5_set_rtc_from_tm(&m, &t);
+    mock_wp5_install(&m);
+    set_log_mode(LOG_NONE);
+
+    assert(set_startup_time(16, 8, 0, 0));
+    assert(set_shutdown_time(15, 22, 30, 0));
+
+    Wp5StatusSnapshot snap;
+    assert(wp5_read_status(-1, &snap) == 0);
+    assert(snap.model == MODEL_WITTYPI_5);
+    assert(snap.has_fw_version && snap.fw_major == 1 && snap.fw_minor == 8);
+    assert(approx_eq(snap.temperature_c, 26.25f, 0.001f));
+    assert(approx_eq(snap.vusb_v, 5.025f, 0.001f));
+    assert(approx_eq(snap.vin_v, 12.100f, 0.001f));
+    assert(approx_eq(snap.vout_v, 5.100f, 0.001f));
+    assert(approx_eq(snap.iout_a, 0.980f, 0.001f));
+    assert(snap.power_mode == POWER_VIA_VIN);
+    assert(snap.rpi_state == 2);
+    assert(snap.startup_reason == ACTION_REASON_BUTTON_CLICK);
+    assert(snap.shutdown_reason == ACTION_REASON_ALARM2);
+    assert(snap.script_in_use);
+    assert(snap.has_rtc_time && snap.rtc_valid && snap.rtc_time.wday == 3);
+    assert(snap.has_dst);
+    assert(snap.startup_alarm.valid && snap.startup_alarm.day == 16 && snap.startup_alarm.hour == 8);
+    assert(snap.shutdown_alarm.valid && snap.shutdown_alarm.day == 15 && snap.shutdown_alarm.minute == 30);
+
+    assert(wp5_read_status(-1, NULL) == -EINVAL);
+    mock_wp5_uninstall();
+}
+
+static void test_config_ops(const char *lock_path) {
+    MockWp5 m;
+    mock_wp5_init(&m);
+    m.lock_file_path = lock_path;
+    mock_wp5_install(&m);
+    set_log_mode(LOG_NONE);
+
+    Wp5ConfigValue val = {.type = WP5_CFG_INT, .int_val = 42};
+    assert(wp5_config_set_key(-1, "power_cut_delay", &val) == 0);
+    Wp5ConfigValue got = {0};
+    assert(wp5_config_get_key(-1, "power_cut_delay", &got) == 0);
+    assert(got.type == WP5_CFG_INT && got.int_val == 42);
+
+    /* Signed key */
+    val = (Wp5ConfigValue){.type = WP5_CFG_INT, .int_val = -15};
+    assert(wp5_config_set_key(-1, "adj_iout", &val) == 0);
+    assert(wp5_config_get_key(-1, "adj_iout", &got) == 0 && got.int_val == -15);
+
+    /* Float voltage threshold */
+    val = (Wp5ConfigValue){.type = WP5_CFG_FLOAT, .float_val = 11.4f};
+    assert(wp5_config_set_key(-1, "low_voltage_threshold", &val) == 0);
+    assert(wp5_config_get_key(-1, "low_voltage_threshold", &got) == 0);
+    assert(got.type == WP5_CFG_FLOAT && approx_eq(got.float_val, 11.4f, 0.05f));
+
+    /* Invalid range and unknown key */
+    val = (Wp5ConfigValue){.type = WP5_CFG_FLOAT, .float_val = 1.5f};
+    assert(wp5_config_set_key(-1, "low_voltage_threshold", &val) == -EINVAL);
+    val = (Wp5ConfigValue){.type = WP5_CFG_INT, .int_val = 6};
+    assert(wp5_config_set_key(-1, "voltage_confirm_count", &val) == -EINVAL);
+    assert(wp5_config_get_key(-1, "no_such_key", &got) == -ENOENT);
+
+    /* get_all returns all 20 keys on HAT+ fw 1.8 */
+    Wp5ConfigEntry entries[32];
+    size_t count = 0;
+    assert(wp5_config_get_all(-1, entries, 32, &count) == 0);
+    assert(count == wp5_config_key_count());
+
+    /* Mini model disables vin_hot_standby */
+    mock_wp5_set_model(&m, FW_ID_WITTYPI_5_MINI);
+    assert(wp5_config_get_key(-1, "vin_hot_standby", &got) == -ENOSYS);
+    assert(wp5_config_get_all(-1, entries, 32, &count) == 0);
+    assert(count == wp5_config_key_count() - 1);
+
+    /* L3V7 voltage range */
+    mock_wp5_set_model(&m, FW_ID_WITTYPI_5_L3V7);
+    val = (Wp5ConfigValue){.type = WP5_CFG_FLOAT, .float_val = 3.5f};
+    assert(wp5_config_set_key(-1, "low_voltage_threshold", &val) == 0);
+    val = (Wp5ConfigValue){.type = WP5_CFG_FLOAT, .float_val = 5.0f};
+    assert(wp5_config_set_key(-1, "low_voltage_threshold", &val) == -EINVAL);
+
+    /* Old fw 1.4 disables vin_hot_standby and voltage_confirm_count */
+    mock_wp5_set_model(&m, FW_ID_WITTYPI_5);
+    mock_wp5_set_fw_version(&m, 1, 4);
+    assert(wp5_config_get_key(-1, "vin_hot_standby", &got) == -ENOSYS);
+    assert(wp5_config_get_key(-1, "voltage_confirm_count", &got) == -ENOSYS);
+
+    mock_wp5_uninstall();
+}
+
+static void test_file_and_admin_ops(const char *lock_path) {
+    MockWp5 m;
+    mock_wp5_init(&m);
+    m.lock_file_path = lock_path;
+    m.download_chunk_size = 16;
+    mock_wp5_install(&m);
+    set_log_mode(LOG_NONE);
+
+    const char *script = "BEGIN 2026-01-01 00:00:00\nON M5\nOFF M10\n";
+    uint8_t status = 0xFF;
+
+    /* Reject bad filename & reserved chars */
+    assert(wp5_upload_schedule_buffer(-1, "../bad.wpi", (const uint8_t *)script, strlen(script), &status) == -EINVAL);
+    assert(wp5_upload_schedule_buffer(-1, "bad.txt", (const uint8_t *)script, strlen(script), &status) == -EINVAL);
+    assert(wp5_upload_schedule_buffer(-1, "bad.wpi", (const uint8_t *)"A|B", 3, &status) == -EINVAL);
+
+    /* Upload -> list -> activate -> download -> delete(busy) -> purge -> delete(ok) */
+    assert(wp5_upload_schedule_buffer(-1, "test1.wpi", (const uint8_t *)script, strlen(script), &status) == 0);
+    assert(status == ADMIN_STATUS_OK);
+
+    char **names = NULL;
+    size_t ncount = 0;
+    assert(wp5_list_remote_files(-1, DIRECTORY_SCHEDULE, &names, &ncount) == 0);
+    assert(ncount == 1 && strcmp(names[0], "test1.wpi") == 0);
+    wp5_free_string_list(names, ncount);
+
+    assert(wp5_activate_schedule(-1, "test1.wpi", &status) == 0);
+    assert(is_script_in_use());
+
+    uint8_t *dl = NULL;
+    size_t dl_len = 0;
+    assert(wp5_download_remote_buffer(-1, DIRECTORY_SCHEDULE, "test1.wpi", &dl, &dl_len, 1024, &status) == 0);
+    assert(dl_len == strlen(script) && memcmp(dl, script, dl_len) == 0);
+    free(dl);
+
+    /* max_bytes enforcement */
+    assert(wp5_download_remote_buffer(-1, DIRECTORY_SCHEDULE, "test1.wpi", &dl, &dl_len, 8, &status) == -EMSGSIZE);
+
+    /* Active delete returns -EBUSY */
+    assert(wp5_delete_schedule(-1, "test1.wpi", &status) == -EBUSY);
+
+    /* Purge then delete */
+    assert(wp5_exec_admin_op(-1, "purge_script", &status) == 0);
+    assert(!is_script_in_use());
+    assert(wp5_delete_schedule(-1, "test1.wpi", &status) == 0);
+
+    /* Unknown admin op */
+    assert(wp5_exec_admin_op(-1, "does_not_exist", &status) == -ENOENT);
+    assert(wp5_exec_admin_op(-1, "sync_conf", &status) == 0);
+
+    /* Log download from DIRECTORY_LOG */
+    const char *log_data = "[2026-12-20] Boot OK\n[2026-12-20] Line 2 with more text\n";
+    assert(mock_wp5_add_file_in_dir(&m, DIRECTORY_LOG, "WittyPi5.log",
+                                    (const uint8_t *)log_data, strlen(log_data), false));
+    assert(wp5_download_remote_buffer(-1, DIRECTORY_LOG, "WittyPi5.log", &dl, &dl_len, 4096, &status) == 0);
+    assert(dl_len == strlen(log_data) && memcmp(dl, log_data, dl_len) == 0);
+    free(dl);
+
+    mock_wp5_uninstall();
+}
+
+int main(void) {
+    char lock_path[64];
+    make_lock_path(lock_path, sizeof(lock_path));
+
+    test_status_snapshot(lock_path);
+    test_config_ops(lock_path);
+    test_file_and_admin_ops(lock_path);
+
+    unlink(lock_path);
+    puts("All wp5ops unit tests passed");
+    return 0;
+}

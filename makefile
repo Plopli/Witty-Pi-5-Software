@@ -54,8 +54,11 @@ debpkg: wp5d wp5
 wp5: wp5.c wp5lib.o wp5dst.o
 	$(CC) $(CFLAGS) -o wp5 wp5.c wp5lib.o wp5dst.o
 
-wp5d: wp5d.c wp5lib.o wp5dst.o
-	$(CC) $(CFLAGS) -o wp5d wp5d.c wp5lib.o wp5dst.o
+wp5d: wp5d.c wp5lib.o wp5dst.o wp5ops.o
+	$(CC) $(CFLAGS) -o wp5d wp5d.c wp5lib.o wp5dst.o wp5ops.o
+
+wp5ops.o: wp5ops.c wp5ops.h wp5lib.h wp5dst.h
+	$(CC) $(CFLAGS) -c wp5ops.c -o wp5ops.o
 
 wp5lib.o: wp5lib.c wp5lib.h wp5dst.h
 	$(CC) $(CFLAGS) -c wp5lib.c -o wp5lib.o
@@ -72,8 +75,8 @@ clean:
 	rm -f debpkg/lib/systemd/system/wp5d_reboot.service
 	rm -f wp5
 	rm -f wp5d
-	rm -f wp5lib.o wp5dst.o
-	rm -f tests/test_dst tests/test_wp5lib tests/test_wp5d tests/wp5lib_test.o
+	rm -f wp5lib.o wp5dst.o wp5ops.o
+	rm -f tests/test_dst tests/test_wp5lib tests/test_wp5d tests/test_wp5ops tests/wp5lib_test.o tests/wp5ops_test.o
 
 # Host-side tests; do not require Raspberry Pi hardware or an I2C adapter.
 SANITIZE ?= 1
@@ -96,4 +99,7 @@ test:
 	./tests/test_wp5lib
 	$(CC) $(TEST_CFLAGS) -I. -o tests/test_wp5d tests/test_wp5d.c tests/mock_wp5.c wp5dst.c tests/wp5lib_test.o $(TEST_LDFLAGS)
 	./tests/test_wp5d
-	rm -f tests/test_wp5lib tests/test_wp5d tests/wp5lib_test.o
+	$(CC) $(TEST_CFLAGS) -I. -c wp5ops.c -o tests/wp5ops_test.o
+	$(CC) $(TEST_CFLAGS) -I. -o tests/test_wp5ops tests/test_wp5ops.c tests/mock_wp5.c wp5dst.c tests/wp5lib_test.o tests/wp5ops_test.o $(TEST_LDFLAGS)
+	./tests/test_wp5ops
+	rm -f tests/test_wp5lib tests/test_wp5d tests/test_wp5ops tests/wp5lib_test.o tests/wp5ops_test.o

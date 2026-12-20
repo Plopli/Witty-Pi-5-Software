@@ -50,13 +50,17 @@ static bool parse_and_verify_upload_crc(const uint8_t *buf, size_t len,
     return true;
 }
 
-static int find_file_index(const MockWp5 *m, const char *name) {
+static int find_file_index_in_dir(const MockWp5 *m, uint8_t dir, const char *name) {
     for (int i = 0; i < MOCK_WP5_MAX_FILES; ++i) {
-        if (m->files[i].used && strcmp(m->files[i].name, name) == 0) {
+        if (m->files[i].used && m->files[i].dir == dir && strcmp(m->files[i].name, name) == 0) {
             return i;
         }
     }
     return -1;
+}
+
+static int find_file_index(const MockWp5 *m, const char *name) {
+    return find_file_index_in_dir(m, DIRECTORY_SCHEDULE, name);
 }
 
 static void prepare_download_chunk(MockWp5 *m) {
@@ -107,21 +111,19 @@ static uint8_t execute_admin_command(MockWp5 *m, uint16_t psw_cmd) {
 
     switch (psw_cmd) {
         case I2C_ADMIN_PWD_CMD_LIST_FILES: {
-            if (m->regs[I2C_ADMIN_DIR] < DIRECTORY_ROOT ||
-                m->regs[I2C_ADMIN_DIR] > DIRECTORY_SCHEDULE) {
+            uint8_t dir = m->regs[I2C_ADMIN_DIR];
+            if (dir < DIRECTORY_ROOT || dir > DIRECTORY_SCHEDULE) {
                 return ADMIN_STATUS_INVALID_DIRECTORY;
             }
             size_t pos = 0;
             m->download_buf[pos++] = LIST_BEGIN;
-            if (m->regs[I2C_ADMIN_DIR] == DIRECTORY_SCHEDULE) {
-                for (int i = 0; i < MOCK_WP5_MAX_FILES; ++i) {
-                    if (!m->files[i].used) continue;
-                    size_t nlen = strlen(m->files[i].name);
-                    if (pos + nlen + 4 >= MOCK_WP5_BUF_SIZE) break;
-                    memcpy(m->download_buf + pos, m->files[i].name, nlen);
-                    pos += nlen;
-                    m->download_buf[pos++] = LIST_DELIMITER;
-                }
+            for (int i = 0; i < MOCK_WP5_MAX_FILES; ++i) {
+                if (!m->files[i].used || m->files[i].dir != dir) continue;
+                size_t nlen = strlen(m->files[i].name);
+                if (pos + nlen + 4 >= MOCK_WP5_BUF_SIZE) break;
+                memcpy(m->download_buf + pos, m->files[i].name, nlen);
+                pos += nlen;
+                m->download_buf[pos++] = LIST_DELIMITER;
             }
             if (pos == 1) {
                 m->download_buf[pos++] = LIST_DELIMITER;
@@ -132,6 +134,46 @@ static uint8_t execute_admin_command(MockWp5 *m, uint16_t psw_cmd) {
             m->download_buf[pos++] = LIST_END;
             m->download_len = pos;
             m->download_pos = 0;
+            return ADMIN_STATUS_OK;
+        }
+
+        case I2C_ADMIN_PWD_CMD_CHOOSE_SCRIPT: {
+            if (m->regs[I2C_ADMIN_DIR] != DIRECTORY_SCHEDULE) {
+                return ADMIN_STATUS_INVALID_DIRECTORY;
+            }
+            size_t first = 0, last = 0;
+            if (!parse_and_verify_upload_crc(m->upload_buf, m->upload_len, &first, &last) ||
+                first != last) {
+                return ADMIN_STATUS_INVALID_PACKET;
+            }
+            size_t name_len = first - 1;
+            if (name_len == 0 || name_len >= MOCK_WP5_MAX_NAME_LEN) {
+                return ADMIN_STATUS_INVALID_PACKET;
+            }
+            char name[MOCK_WP5_MAX_NAME_LEN];
+            memcpy(name, m->upload_buf + 1, name_len);
+            name[name_len] = '\0';
+            int idx = find_file_index_in_dir(m, DIRECTORY_SCHEDULE, name);
+            if (idx < 0) {
+                return ADMIN_STATUS_FILE_NOT_FOUND;
+            }
+            for (int i = 0; i < MOCK_WP5_MAX_FILES; ++i) {
+                if (m->files[i].used && m->files[i].dir == DIRECTORY_SCHEDULE) {
+                    m->files[i].active = false;
+                }
+            }
+            m->files[idx].active = true;
+            m->regs[I2C_MISC] |= 0x01;
+            return ADMIN_STATUS_OK;
+        }
+
+        case I2C_ADMIN_PWD_CMD_PURGE_SCRIPT: {
+            for (int i = 0; i < MOCK_WP5_MAX_FILES; ++i) {
+                if (m->files[i].used && m->files[i].dir == DIRECTORY_SCHEDULE) {
+                    m->files[i].active = false;
+                }
+            }
+            m->regs[I2C_MISC] &= (uint8_t)~0x01u;
             return ADMIN_STATUS_OK;
         }
 
@@ -162,7 +204,9 @@ static uint8_t execute_admin_command(MockWp5 *m, uint16_t psw_cmd) {
         }
 
         case I2C_ADMIN_PWD_CMD_FILE_DOWNLOAD: {
-            if (m->regs[I2C_ADMIN_DIR] != DIRECTORY_SCHEDULE) {
+            uint8_t dir = m->regs[I2C_ADMIN_DIR];
+            if (dir != DIRECTORY_SCHEDULE && dir != DIRECTORY_LOG &&
+                dir != DIRECTORY_CONF && dir != DIRECTORY_ROOT) {
                 return ADMIN_STATUS_INVALID_DIRECTORY;
             }
             size_t first = 0, last = 0;
@@ -177,7 +221,7 @@ static uint8_t execute_admin_command(MockWp5 *m, uint16_t psw_cmd) {
             char name[MOCK_WP5_MAX_NAME_LEN];
             memcpy(name, m->upload_buf + 1, name_len);
             name[name_len] = '\0';
-            int idx = find_file_index(m, name);
+            int idx = find_file_index_in_dir(m, dir, name);
             if (idx < 0) {
                 return ADMIN_STATUS_FILE_NOT_FOUND;
             }
@@ -512,11 +556,11 @@ void mock_wp5_set_rtc_from_tm(MockWp5 *m, const struct tm *local) {
     m->regs[I2C_VREG_RX8025_SEC] = dec_to_bcd((uint8_t)local->tm_sec);
 }
 
-bool mock_wp5_add_file(MockWp5 *m, const char *name, const uint8_t *data, size_t size, bool active) {
+bool mock_wp5_add_file_in_dir(MockWp5 *m, uint8_t dir, const char *name, const uint8_t *data, size_t size, bool active) {
     if (!name || size > MOCK_WP5_MAX_FILE_SIZE || strlen(name) >= MOCK_WP5_MAX_NAME_LEN) {
         return false;
     }
-    int idx = find_file_index(m, name);
+    int idx = find_file_index_in_dir(m, dir, name);
     if (idx < 0) {
         for (int i = 0; i < MOCK_WP5_MAX_FILES; ++i) {
             if (!m->files[i].used) {
@@ -530,6 +574,7 @@ bool mock_wp5_add_file(MockWp5 *m, const char *name, const uint8_t *data, size_t
     }
     m->files[idx].used = true;
     m->files[idx].active = active;
+    m->files[idx].dir = dir;
     snprintf(m->files[idx].name, sizeof(m->files[idx].name), "%s", name);
     if (size > 0 && data != NULL) {
         memcpy(m->files[idx].data, data, size);
@@ -538,9 +583,17 @@ bool mock_wp5_add_file(MockWp5 *m, const char *name, const uint8_t *data, size_t
     return true;
 }
 
-const MockWp5File *mock_wp5_find_file(const MockWp5 *m, const char *name) {
-    int idx = find_file_index(m, name);
+bool mock_wp5_add_file(MockWp5 *m, const char *name, const uint8_t *data, size_t size, bool active) {
+    return mock_wp5_add_file_in_dir(m, DIRECTORY_SCHEDULE, name, data, size, active);
+}
+
+const MockWp5File *mock_wp5_find_file_in_dir(const MockWp5 *m, uint8_t dir, const char *name) {
+    int idx = find_file_index_in_dir(m, dir, name);
     return idx >= 0 ? &m->files[idx] : NULL;
+}
+
+const MockWp5File *mock_wp5_find_file(const MockWp5 *m, const char *name) {
+    return mock_wp5_find_file_in_dir(m, DIRECTORY_SCHEDULE, name);
 }
 
 void mock_wp5_install(MockWp5 *m) {
