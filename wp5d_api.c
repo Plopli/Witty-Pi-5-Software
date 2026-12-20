@@ -12,6 +12,7 @@
 #include <strings.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/timex.h>
 #include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
@@ -23,6 +24,57 @@ static uint64_t now_mono_ms(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)ts.tv_nsec / 1000000ULL;
+}
+
+bool wp5d_is_system_clock_synced_ex(time_t (*wall_fn)(void *),
+                                    bool (*ntp_fn)(void *),
+                                    void *ctx) {
+    time_t now = wall_fn ? wall_fn(ctx) : time(NULL);
+    if (now == (time_t)-1) {
+        return false;
+    }
+    struct tm local;
+    if (!localtime_r(&now, &local)) {
+        return false;
+    }
+    int year = local.tm_year + 1900;
+    if (year < 2025 || year > 2099) {
+        return false;
+    }
+
+    if (ntp_fn != NULL) {
+        return ntp_fn(ctx);
+    }
+
+    struct timex tx;
+    memset(&tx, 0, sizeof(tx));
+    int rc = adjtimex(&tx);
+    return rc >= 0 && rc != TIME_ERROR && (tx.status & STA_UNSYNC) == 0;
+}
+
+bool wp5d_is_system_clock_synced(void) {
+    return wp5d_is_system_clock_synced_ex(NULL, NULL, NULL);
+}
+
+time_t wp5d_runtime_wall_time(const Wp5dRuntime *rt) {
+    if (rt && rt->wall_time_fn) {
+        return rt->wall_time_fn(rt->ctx);
+    }
+    return time(NULL);
+}
+
+uint64_t wp5d_runtime_mono_ms(const Wp5dRuntime *rt) {
+    if (rt && rt->mono_ms_fn) {
+        return rt->mono_ms_fn(rt->ctx);
+    }
+    return now_mono_ms();
+}
+
+bool wp5d_runtime_is_ntp_synced(const Wp5dRuntime *rt) {
+    if (!rt) {
+        return wp5d_is_system_clock_synced();
+    }
+    return wp5d_is_system_clock_synced_ex(rt->wall_time_fn, rt->ntp_synced_fn, rt->ctx);
 }
 
 static bool parse_numeric_gid(const char *s, gid_t *out) {
@@ -464,6 +516,10 @@ int wp5d_api_dispatch_line(const char *line, size_t len, const Wp5dAuthConfig *a
         wp5_json_append_cstr(out, ",\"model\":"); wp5_json_append_str(out, mname);
         wp5_json_append_cstr(out, ",\"fw_version\":");
         if (fw[0]) wp5_json_append_str(out, fw); else wp5_json_append_null(out);
+        wp5_json_append_cstr(out, ",\"ntp_synced\":"); wp5_json_append_bool(out, wp5d_runtime_is_ntp_synced(rt));
+        wp5_json_append_cstr(out, ",\"last_rtc_sync_epoch\":");
+        if (rt->has_last_rtc_sync) wp5_json_append_int(out, rt->last_rtc_sync_epoch);
+        else wp5_json_append_null(out);
         wp5_json_append_cstr(out, "}");
         end_ok(out);
     } else if (strcmp(method, "status.get") == 0) {
@@ -504,10 +560,16 @@ int wp5d_api_dispatch_line(const char *line, size_t len, const Wp5dAuthConfig *a
             wp5_proto_build_error(out, id_raw, id_len, "EINVAL", "Missing direction (to-rtc|to-sys|network)");
         } else {
             bool ok = false;
-            if (strcmp(dir, "to-rtc") == 0) ok = system_to_rtc();
-            else if (strcmp(dir, "to-sys") == 0) ok = rtc_to_system();
-            else if (strcmp(dir, "network") == 0) ok = network_to_system_and_rtc();
-            else {
+            bool wrote_rtc = false;
+            if (strcmp(dir, "to-rtc") == 0) {
+                ok = system_to_rtc();
+                wrote_rtc = ok;
+            } else if (strcmp(dir, "to-sys") == 0) {
+                ok = rtc_to_system();
+            } else if (strcmp(dir, "network") == 0) {
+                ok = network_to_system_and_rtc();
+                wrote_rtc = ok;
+            } else {
                 wp5_proto_build_error(out, id_raw, id_len, "EINVAL", "Invalid direction");
                 free(dir); free(method); return 0;
             }
@@ -515,6 +577,10 @@ int wp5d_api_dispatch_line(const char *line, size_t len, const Wp5dAuthConfig *a
             if (!ok) {
                 wp5_proto_build_error(out, id_raw, id_len, "EIO", "RTC synchronization failed");
             } else {
+                if (wrote_rtc) {
+                    rt->has_last_rtc_sync = true;
+                    rt->last_rtc_sync_epoch = (int64_t)wp5d_runtime_wall_time(rt);
+                }
                 rt->has_cached_status = false;
                 begin_ok(out, id_raw, id_len);
                 wp5_json_append_cstr(out, "{\"synced\":true}");
@@ -879,6 +945,16 @@ int wp5d_api_dispatch_line(const char *line, size_t len, const Wp5dAuthConfig *a
                 free(action);
                 wp5_proto_build_error(out, id_raw, id_len, "EINVAL", "action must be poweroff or reboot");
                 free(method); return 0;
+            }
+            if (wp5d_runtime_is_ntp_synced(rt)) {
+                if (system_to_rtc()) {
+                    rt->has_last_rtc_sync = true;
+                    rt->last_rtc_sync_epoch = (int64_t)wp5d_runtime_wall_time(rt);
+                    rt->has_cached_status = false;
+                    print_log("Synced NTP-disciplined system clock to RTC before %s.\n", action);
+                } else {
+                    print_log("Warning: failed syncing system clock to RTC before %s; proceeding.\n", action);
+                }
             }
             if (!i2c_set(dev, I2C_ADMIN_SHUTDOWN, (uint8_t)val)) {
                 wp5_proto_build_error(out, id_raw, id_len, "EIO", "Failed to notify Witty Pi");

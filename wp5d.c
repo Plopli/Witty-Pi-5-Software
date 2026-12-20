@@ -10,8 +10,10 @@
 #include <signal.h>
 #include <unistd.h>
 #include <time.h>
+#include <ctype.h>
 
 #include "wp5d_api.h"
+#include "wp5dst.h"
 #include "wp5lib.h"
 #include "wp5rpc.h"
 
@@ -38,6 +40,13 @@ typedef struct {
     int max_iterations; /* <= 0 means run indefinitely */
     Wp5dAuthConfig auth_override;
     bool has_auth_override;
+    bool has_rtc_sync_interval;
+    int64_t rtc_sync_interval_sec;
+    bool has_rtc_drift_threshold;
+    int64_t rtc_drift_threshold_sec;
+    bool (*ntp_synced_fn)(void *ctx);
+    uint64_t (*mono_ms_fn)(void *ctx);
+    time_t (*wall_time_fn)(void *ctx);
 } Wp5dConfig;
 
 
@@ -101,6 +110,196 @@ static uint64_t daemon_mono_ms(void) {
 }
 
 
+static bool parse_nonneg_i64(const char *s, int64_t *out) {
+    if (!s || !*s || !out) return false;
+    for (size_t i = 0; s[i] != '\0'; ++i) {
+        if (!isdigit((unsigned char)s[i])) return false;
+    }
+    errno = 0;
+    char *end = NULL;
+    long long v = strtoll(s, &end, 10);
+    if (errno != 0 || !end || *end != '\0' || v < 0) return false;
+    *out = (int64_t)v;
+    return true;
+}
+
+
+typedef enum {
+    RTC_READ_OK = 0,
+    RTC_READ_INVALID,
+    RTC_READ_AMBIGUOUS,
+    RTC_READ_IO_ERR,
+} RtcReadUtcStatus;
+
+
+static bool tm_matches_dt(const struct tm *t, const DateTime *dt) {
+    return t->tm_year == dt->year - 1900 &&
+           t->tm_mon == dt->month - 1 &&
+           t->tm_mday == dt->day &&
+           t->tm_hour == dt->hour &&
+           t->tm_min == dt->min &&
+           t->tm_sec == dt->sec;
+}
+
+
+/* Convert the RTC wall clock into UTC safely, skipping ambiguous or boundary
+ * DST windows so periodic drift checks never introduce a 1-hour error. */
+static RtcReadUtcStatus read_rtc_utc_safe(time_t now_wall, time_t *rtc_utc_out) {
+    time_t before = now_wall - 60;
+    time_t after = now_wall + 60;
+    struct tm tm_before, tm_after;
+    if (!localtime_r(&before, &tm_before) || !localtime_r(&after, &tm_after)) {
+        return RTC_READ_AMBIGUOUS;
+    }
+    if (tm_before.tm_isdst != tm_after.tm_isdst) {
+        return RTC_READ_AMBIGUOUS;
+    }
+
+    int fw_major = 0, fw_minor = 0;
+    if (!get_firmware_version(&fw_major, &fw_minor)) {
+        return RTC_READ_IO_ERR;
+    }
+    bool supports_dst = fw_major > 1 || (fw_major == 1 && fw_minor >= 8);
+
+    int lock_fd = lock_file();
+    if (lock_fd < 0) {
+        return RTC_READ_IO_ERR;
+    }
+
+    RtcReadUtcStatus status = RTC_READ_IO_ERR;
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        int isdst = -1;
+        Wp5DstRule rule = {0};
+        bool applied = false;
+        if (supports_dst && !wp5_read_dst_settings(&rule, &applied)) {
+            status = RTC_READ_IO_ERR;
+            goto done;
+        }
+        if (supports_dst && rule.offset_minutes != 0) {
+            isdst = applied ? 1 : 0;
+        }
+
+        DateTime dt;
+        if (!get_rtc_time(&dt)) {
+            status = RTC_READ_IO_ERR;
+            goto done;
+        }
+        if (!is_time_valid(&dt)) {
+            status = RTC_READ_INVALID;
+            goto done;
+        }
+
+        if (isdst >= 0) {
+            int check_applied = i2c_get(-1, I2C_CONF_DST_APPLIED);
+            if (check_applied < 0) {
+                status = RTC_READ_IO_ERR;
+                goto done;
+            }
+            if ((check_applied != 0) != applied) {
+                continue;
+            }
+        } else {
+            /* Firmware DST disabled: detect ambiguous autumn fall-back hour. */
+            struct tm t0 = {.tm_year = dt.year - 1900, .tm_mon = dt.month - 1,
+                            .tm_mday = dt.day, .tm_hour = dt.hour,
+                            .tm_min = dt.min, .tm_sec = dt.sec, .tm_isdst = 0};
+            struct tm t1 = t0;
+            t1.tm_isdst = 1;
+            time_t u0 = mktime(&t0);
+            time_t u1 = mktime(&t1);
+            struct tm c0, c1;
+            bool ok0 = (u0 != (time_t)-1) && localtime_r(&u0, &c0) && tm_matches_dt(&c0, &dt) && (c0.tm_isdst == 0);
+            bool ok1 = (u1 != (time_t)-1) && localtime_r(&u1, &c1) && tm_matches_dt(&c1, &dt) && (c1.tm_isdst > 0);
+            if (ok0 && ok1 && u0 != u1) {
+                status = RTC_READ_AMBIGUOUS;
+                goto done;
+            }
+        }
+
+        struct tm tm_val = {.tm_year = dt.year - 1900, .tm_mon = dt.month - 1,
+                            .tm_mday = dt.day, .tm_hour = dt.hour,
+                            .tm_min = dt.min, .tm_sec = dt.sec, .tm_isdst = isdst};
+        time_t instant = mktime(&tm_val);
+        if (instant == (time_t)-1) {
+            status = RTC_READ_AMBIGUOUS;
+            goto done;
+        }
+        struct tm check;
+        if (!localtime_r(&instant, &check) || !tm_matches_dt(&check, &dt) ||
+            (isdst >= 0 && (check.tm_isdst > 0) != (isdst > 0))) {
+            status = RTC_READ_AMBIGUOUS;
+            goto done;
+        }
+        if (isdst >= 0 && !wp5_dst_matches_system_timezone(&rule, instant)) {
+            status = RTC_READ_AMBIGUOUS;
+            goto done;
+        }
+        if (rtc_utc_out) *rtc_utc_out = instant;
+        status = RTC_READ_OK;
+        goto done;
+    }
+    status = RTC_READ_AMBIGUOUS;
+
+done:
+    unlock_file(lock_fd);
+    return status;
+}
+
+
+static bool try_sync_system_to_rtc(Wp5dRuntime *rt, time_t now_wall, uint64_t now_mono, const char *reason) {
+    if (system_to_rtc()) {
+        rt->has_last_rtc_sync = true;
+        rt->last_rtc_sync_epoch = (int64_t)now_wall;
+        rt->last_drift_check_mono_ms = now_mono;
+        rt->next_retry_mono_ms = 0;
+        rt->has_cached_status = false;
+        print_log("RTC updated from system clock (%s).\n", reason);
+        return true;
+    }
+    rt->next_retry_mono_ms = now_mono + WP5D_RTC_SYNC_RETRY_BACKOFF_MS;
+    print_log("Failed updating RTC from system clock (%s); retrying after backoff.\n", reason);
+    return false;
+}
+
+
+static void evaluate_ntp_rtc_sync(Wp5dRuntime *rt, time_t now_wall, uint64_t now_mono, bool is_boot) {
+    time_t rtc_utc = 0;
+    RtcReadUtcStatus rrc = read_rtc_utc_safe(now_wall, &rtc_utc);
+    if (rrc == RTC_READ_INVALID) {
+        if (try_sync_system_to_rtc(rt, now_wall, now_mono, is_boot ? "boot, RTC invalid, NTP synced" : "post-NTP, RTC invalid")) {
+            rt->initial_ntp_sync_done = true;
+        }
+        return;
+    }
+    if (rrc == RTC_READ_AMBIGUOUS || rrc == RTC_READ_IO_ERR) {
+        rt->next_retry_mono_ms = now_mono + WP5D_RTC_SYNC_RETRY_BACKOFF_MS;
+        print_log("Skipping RTC drift check (%s); retrying after backoff.\n",
+                  rrc == RTC_READ_AMBIGUOUS ? "DST/ambiguous window" : "I/O error");
+        return;
+    }
+
+    int64_t drift = (int64_t)now_wall - (int64_t)rtc_utc;
+    if (drift < 0) drift = -drift;
+    if (drift >= rt->rtc_drift_threshold_sec) {
+        char msg[96];
+        snprintf(msg, sizeof(msg), "%s, drift %lld s >= %lld s",
+                 is_boot ? "boot with NTP synced" : (rt->initial_ntp_sync_done ? "periodic drift" : "post-NTP catch-up"),
+                 (long long)drift, (long long)rt->rtc_drift_threshold_sec);
+        if (try_sync_system_to_rtc(rt, now_wall, now_mono, msg)) {
+            rt->initial_ntp_sync_done = true;
+        }
+    } else {
+        rt->initial_ntp_sync_done = true;
+        rt->last_drift_check_mono_ms = now_mono;
+        rt->next_retry_mono_ms = 0;
+        if (is_boot) {
+            print_log("RTC matches NTP-synced system clock (drift %lld s < %lld s).\n",
+                      (long long)drift, (long long)rt->rtc_drift_threshold_sec);
+        }
+    }
+}
+
+
 static void run_hardware_tick(Wp5dRuntime *rt, bool *should_exit) {
     *should_exit = false;
 
@@ -112,33 +311,57 @@ static void run_hardware_tick(Wp5dRuntime *rt, bool *should_exit) {
     }
 
     int model = detect_wittypi_model(rt->i2c_dev);
+    bool just_connected = false;
     if (model != rt->cur_model && model > MODEL_UNKNOWN && model < wittypi_models_count) {
         rt->cur_model = model;
+        just_connected = true;
         print_log("Connected to %s\n", wittypi_models[model]);
 
-        /* Synchronize time once */
-        DateTime dt;
-        if (get_rtc_time(&dt) && is_time_valid(&dt)) {
-            print_log("RTC has valid time, write RTC time into system...\n");
-            if (rtc_to_system()) {
-                print_log("Done :)\n");
+        time_t now_wall = wp5d_runtime_wall_time(rt);
+        uint64_t now_mono = wp5d_runtime_mono_ms(rt);
+        bool ntp_synced = wp5d_runtime_is_ntp_synced(rt);
+
+        if (!ntp_synced) {
+            DateTime dt;
+            if (get_rtc_time(&dt) && is_time_valid(&dt)) {
+                print_log("RTC has valid time and system clock is not NTP-synced; writing RTC time into system...\n");
+                if (rtc_to_system()) {
+                    print_log("Done :)\n");
+                } else {
+                    print_log("Failed :(\n");
+                }
             } else {
-                print_log("Failed :(\n");
+                print_log("RTC has invalid time and system clock is not NTP-synced yet; deferring RTC sync until NTP locks.\n");
             }
+            rt->initial_ntp_sync_done = false;
         } else {
-            print_log("RTC has invalid time, write system time into RTC...\n");
-            if (system_to_rtc()) {
-                print_log("Done :)\n");
-            } else {
-                print_log("Failed :(\n");
-            }
+            evaluate_ntp_rtc_sync(rt, now_wall, now_mono, true);
         }
+        rt->boot_sync_done = true;
 
         int reason = get_startup_reason();
         print_log("Startup reason: %s\n", action_reasons[reason >= action_reasons_count ? ACTION_REASON_UNKNOWN : reason]);
     }
     if (model == MODEL_UNKNOWN) {
         return;
+    }
+
+    /* Post-NTP catch-up and periodic drift checks on subsequent ticks */
+    if (!just_connected) {
+        time_t now_wall = wp5d_runtime_wall_time(rt);
+        uint64_t now_mono = wp5d_runtime_mono_ms(rt);
+        bool ntp_synced = wp5d_runtime_is_ntp_synced(rt);
+        bool backoff_ok = (rt->next_retry_mono_ms == 0 || now_mono >= rt->next_retry_mono_ms);
+
+        if (ntp_synced && backoff_ok) {
+            if (!rt->initial_ntp_sync_done) {
+                evaluate_ntp_rtc_sync(rt, now_wall, now_mono, false);
+            } else if (rt->rtc_sync_interval_sec > 0 &&
+                       now_mono >= rt->last_drift_check_mono_ms &&
+                       (now_mono - rt->last_drift_check_mono_ms) >= (uint64_t)rt->rtc_sync_interval_sec * 1000ULL) {
+                evaluate_ntp_rtc_sync(rt, now_wall, now_mono, false);
+            }
+        }
     }
 
     /* Poll for shutdown request / implicitly send heartbeat */
@@ -180,6 +403,8 @@ static int wp5d_main_impl(int argc, char *argv[], const Wp5dConfig *cfg) {
 
     bool do_poweroff = false;
     bool do_reboot = false;
+    const char *rtc_interval_cli = NULL;
+    const char *rtc_threshold_cli = NULL;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--poweroff") == 0) {
@@ -190,6 +415,50 @@ static int wp5d_main_impl(int argc, char *argv[], const Wp5dConfig *cfg) {
             sock_path = argv[++i];
         } else if (strcmp(argv[i], "--write-group") == 0 && i + 1 < argc) {
             write_group_cli = argv[++i];
+        } else if (strcmp(argv[i], "--rtc-sync-interval") == 0 && i + 1 < argc) {
+            rtc_interval_cli = argv[++i];
+        } else if (strcmp(argv[i], "--rtc-drift-threshold") == 0 && i + 1 < argc) {
+            rtc_threshold_cli = argv[++i];
+        }
+    }
+
+    int64_t rtc_sync_interval_sec = WP5D_DEFAULT_RTC_SYNC_INTERVAL_SEC;
+    if (rtc_interval_cli) {
+        if (!parse_nonneg_i64(rtc_interval_cli, &rtc_sync_interval_sec)) {
+            print_log("Configuration error: invalid --rtc-sync-interval '%s'\n", rtc_interval_cli);
+            return EXIT_FAILURE;
+        }
+    } else if (cfg && cfg->has_rtc_sync_interval) {
+        if (cfg->rtc_sync_interval_sec < 0) {
+            print_log("Configuration error: negative rtc_sync_interval_sec\n");
+            return EXIT_FAILURE;
+        }
+        rtc_sync_interval_sec = cfg->rtc_sync_interval_sec;
+    } else {
+        const char *env_int = getenv("WP5D_RTC_SYNC_INTERVAL");
+        if (env_int && *env_int && !parse_nonneg_i64(env_int, &rtc_sync_interval_sec)) {
+            print_log("Configuration error: invalid WP5D_RTC_SYNC_INTERVAL '%s'\n", env_int);
+            return EXIT_FAILURE;
+        }
+    }
+
+    int64_t rtc_drift_threshold_sec = WP5D_DEFAULT_RTC_DRIFT_THRESHOLD_SEC;
+    if (rtc_threshold_cli) {
+        if (!parse_nonneg_i64(rtc_threshold_cli, &rtc_drift_threshold_sec) || rtc_drift_threshold_sec < 1) {
+            print_log("Configuration error: invalid --rtc-drift-threshold '%s'\n", rtc_threshold_cli);
+            return EXIT_FAILURE;
+        }
+    } else if (cfg && cfg->has_rtc_drift_threshold) {
+        if (cfg->rtc_drift_threshold_sec < 1) {
+            print_log("Configuration error: rtc_drift_threshold_sec must be >= 1\n");
+            return EXIT_FAILURE;
+        }
+        rtc_drift_threshold_sec = cfg->rtc_drift_threshold_sec;
+    } else {
+        const char *env_thr = getenv("WP5D_RTC_DRIFT_THRESHOLD");
+        if (env_thr && *env_thr && (!parse_nonneg_i64(env_thr, &rtc_drift_threshold_sec) || rtc_drift_threshold_sec < 1)) {
+            print_log("Configuration error: invalid WP5D_RTC_DRIFT_THRESHOLD '%s'\n", env_thr);
+            return EXIT_FAILURE;
         }
     }
 
@@ -214,6 +483,13 @@ static int wp5d_main_impl(int argc, char *argv[], const Wp5dConfig *cfg) {
             if (!rpc_err.is_transport_error) {
                 print_log("power.notify failed: %s (%s)\n", rpc_err.code, rpc_err.message);
                 return 1;
+            }
+        }
+        if (wp5d_is_system_clock_synced_ex(cfg ? cfg->wall_time_fn : NULL,
+                                           cfg ? cfg->ntp_synced_fn : NULL,
+                                           ctx)) {
+            if (!system_to_rtc()) {
+                print_log("Warning: failed syncing system clock to RTC before %s; proceeding.\n", action);
             }
         }
         return i2c_set(-1, I2C_ADMIN_SHUTDOWN, code) ? 0 : 1;
@@ -322,6 +598,11 @@ static int wp5d_main_impl(int argc, char *argv[], const Wp5dConfig *cfg) {
     rt.cur_model = MODEL_UNKNOWN;
     rt.shutdown_fn = shutdown_fn;
     rt.ctx = ctx;
+    rt.rtc_sync_interval_sec = rtc_sync_interval_sec;
+    rt.rtc_drift_threshold_sec = rtc_drift_threshold_sec;
+    rt.ntp_synced_fn = cfg ? cfg->ntp_synced_fn : NULL;
+    rt.mono_ms_fn = cfg ? cfg->mono_ms_fn : NULL;
+    rt.wall_time_fn = cfg ? cfg->wall_time_fn : NULL;
 
     if (disable_socket && poll_sleep_fn != NULL) {
         /* Legacy sleep-hook mode used by unit tests (tests/test_wp5d.c) */

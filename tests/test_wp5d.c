@@ -35,8 +35,19 @@ typedef struct {
     int sig_to_raise;
     bool shutdown_called;
     bool pid_seen_while_running;
+    bool ntp_synced;
     const char *pid_file;
 } DaemonTestCtx;
+
+static bool test_ntp_synced_fn(void *ctx) {
+    DaemonTestCtx *t = (DaemonTestCtx *)ctx;
+    return t->ntp_synced;
+}
+
+static time_t test_wall_time_fn(void *ctx) {
+    DaemonTestCtx *t = (DaemonTestCtx *)ctx;
+    return t->mock ? t->mock->wall_time_sec : time(NULL);
+}
 
 static void test_sleep_fn(void *ctx) {
     DaemonTestCtx *t = (DaemonTestCtx *)ctx;
@@ -167,7 +178,7 @@ static void test_boot_rtc_sync_and_fd_reuse(const char *lock_path, const char *p
                           .tm_hour = 12, .tm_min = 0, .tm_sec = 0, .tm_wday = 1};
     mock_wp5_set_rtc_from_tm(&m, &valid_tm);
 
-    DaemonTestCtx dt = {.mock = &m, .pid_file = pid_path};
+    DaemonTestCtx dt = {.mock = &m, .pid_file = pid_path, .ntp_synced = false};
     mock_wp5_install(&m);
     set_log_mode(LOG_NONE);
 
@@ -176,6 +187,8 @@ static void test_boot_rtc_sync_and_fd_reuse(const char *lock_path, const char *p
         .disable_socket = true,
         .poll_sleep_fn = test_sleep_fn,
         .shutdown_fn = test_shutdown_fn,
+        .ntp_synced_fn = test_ntp_synced_fn,
+        .wall_time_fn = test_wall_time_fn,
         .ctx = &dt,
         .max_iterations = 4,
     };
@@ -185,7 +198,7 @@ static void test_boot_rtc_sync_and_fd_reuse(const char *lock_path, const char *p
     assert(!file_exists(pid_path));
     mock_wp5_uninstall();
 
-    /* Case B: invalid RTC (year 2000) -> system_to_rtc() writes RTC registers */
+    /* Case B: invalid RTC (year 2000) + NTP synced -> system_to_rtc() writes RTC registers */
     unlink(pid_path);
     mock_wp5_init(&m);
     m.lock_file_path = lock_path;
@@ -197,7 +210,7 @@ static void test_boot_rtc_sync_and_fd_reuse(const char *lock_path, const char *p
     m.set_clock_called = false;
     m.reg_writes[I2C_VREG_RX8025_YEAR] = 0;
 
-    dt = (DaemonTestCtx){.mock = &m, .pid_file = pid_path};
+    dt = (DaemonTestCtx){.mock = &m, .pid_file = pid_path, .ntp_synced = true};
     mock_wp5_install(&m);
     set_log_mode(LOG_NONE);
     assert(wp5d_main_impl(1, argv, &cfg) == 0);
