@@ -315,6 +315,25 @@ static bool mock_read_reg(void *ctx, int i2c_dev, uint8_t reg, uint8_t *value, i
 
     *value = m->regs[reg];
 
+    /* Optional 1-second RTC rollover on MIN read (simulates second tick mid-read) */
+    if (reg == I2C_VREG_RX8025_MIN && m->rollover_rtc_on_min_read) {
+        m->rollover_rtc_on_min_read = false;
+        struct tm cur = {
+            .tm_year = 2000 + bcd_to_dec(m->regs[I2C_VREG_RX8025_YEAR]) - 1900,
+            .tm_mon = bcd_to_dec(m->regs[I2C_VREG_RX8025_MONTH]) - 1,
+            .tm_mday = bcd_to_dec(m->regs[I2C_VREG_RX8025_DAY]),
+            .tm_hour = bcd_to_dec(m->regs[I2C_VREG_RX8025_HOUR]),
+            .tm_min = bcd_to_dec(m->regs[I2C_VREG_RX8025_MIN]),
+            .tm_sec = bcd_to_dec(m->regs[I2C_VREG_RX8025_SEC]) + 1,
+            .tm_isdst = -1,
+        };
+        time_t next_t = timegm(&cur);
+        struct tm next_tm;
+        if (next_t != (time_t)-1 && gmtime_r(&next_t, &next_tm) != NULL) {
+            mock_wp5_set_rtc_from_tm(m, &next_tm);
+        }
+    }
+
     /* Optional DST_APPLIED flip after RTC year read (simulates concurrent transition) */
     if (reg == I2C_VREG_RX8025_YEAR && m->flip_dst_applied_on_rtc_read) {
         m->flip_dst_applied_on_rtc_read = false;

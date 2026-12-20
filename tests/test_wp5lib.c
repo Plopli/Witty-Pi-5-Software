@@ -420,16 +420,7 @@ static void test_rtc_and_dst_sync(const char *lock_path) {
     setup_mock(&m, lock_path);
     set_zone("Europe/Amsterdam");
 
-    /* Sun..Sat round-trip for calendar fields + characterization of weekday bug */
-    static const int expected_v540_wday[7] = {
-        1, /* Sun: 0x01 -> bcd_to_dec=1  & 7 = 1 */
-        2, /* Mon: 0x02 -> bcd_to_dec=2  & 7 = 2 */
-        4, /* Tue: 0x04 -> bcd_to_dec=4  & 7 = 4 */
-        0, /* Wed: 0x08 -> bcd_to_dec=8  & 7 = 0 */
-        2, /* Thu: 0x10 -> bcd_to_dec=10 & 7 = 2 */
-        4, /* Fri: 0x20 -> bcd_to_dec=20 & 7 = 4 */
-        0, /* Sat: 0x40 -> bcd_to_dec=40 & 7 = 0 */
-    };
+    /* Sun..Sat round-trip for all calendar fields including one-hot WEEKDAY */
     for (int d = 0; d < 7; ++d) {
         struct tm t = {.tm_year = 2026 - 1900, .tm_mon = 10, .tm_mday = 1 + d,
                        .tm_hour = 10, .tm_min = 20, .tm_sec = 30, .tm_isdst = 0};
@@ -446,9 +437,26 @@ static void test_rtc_and_dst_sync(const char *lock_path) {
         assert(dt.year == 2026 && dt.month == 11 && dt.day == 1 + d);
         assert(dt.hour == 10 && dt.min == 20 && dt.sec == 30);
         assert(m.regs[I2C_VREG_RX8025_WEEKDAY] == (uint8_t)BIT_VALUE(local.tm_wday));
-        /* TODO(phase2-bugfix): get_rtc_time() decodes RX8025 one-hot WEEKDAY (1<<wday) via bcd_to_dec() & 0x07, corrupting Wed-Sat */
-        assert(dt.wday == expected_v540_wday[local.tm_wday]);
+        assert(dt.wday == local.tm_wday);
     }
+
+    /* Invalid/zero RX8025 WEEKDAY masks decode safely to 0 */
+    DateTime dt_mask;
+    m.regs[I2C_VREG_RX8025_WEEKDAY] = 0x00;
+    assert(get_rtc_time(&dt_mask) && dt_mask.wday == 0);
+    m.regs[I2C_VREG_RX8025_WEEKDAY] = 0x80;
+    assert(get_rtc_time(&dt_mask) && dt_mask.wday == 0);
+
+    /* Second rollover mid-read (23:59:59 -> 00:00:00) triggers retry and returns coherent time */
+    struct tm pre_roll = {.tm_year = 2026 - 1900, .tm_mon = 5, .tm_mday = 15,
+                          .tm_hour = 23, .tm_min = 59, .tm_sec = 59, .tm_wday = 1};
+    mock_wp5_set_rtc_from_tm(&m, &pre_roll);
+    m.rollover_rtc_on_min_read = true;
+    DateTime dt_roll;
+    assert(get_rtc_time(&dt_roll));
+    assert(dt_roll.year == 2026 && dt_roll.month == 6 && dt_roll.day == 16);
+    assert(dt_roll.hour == 0 && dt_roll.min == 0 && dt_roll.sec == 0);
+    assert(dt_roll.wday == 2);
 
     /* system_to_rtc(): rejects year < 2025 */
     struct tm y2024 = {.tm_year = 2024 - 1900, .tm_mon = 5, .tm_mday = 1, .tm_hour = 12, .tm_isdst = -1};

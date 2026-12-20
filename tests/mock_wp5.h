@@ -72,6 +72,9 @@ typedef struct {
     /* Fault injection: flip DST_APPLIED (0x35) once when RTC year (0x56) is read */
     bool flip_dst_applied_on_rtc_read;
 
+    /* Fault injection: advance RTC by 1 second once when RTC MIN (0x51) is read */
+    bool rollover_rtc_on_min_read;
+
     /* Admin command & stream emulation */
     uint8_t upload_buf[MOCK_WP5_BUF_SIZE];
     size_t upload_len;

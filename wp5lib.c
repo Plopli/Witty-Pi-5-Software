@@ -1107,6 +1107,21 @@ bool get_system_time(DateTime * dt) {
 
 
 /**
+ * Decode RX8025 one-hot WEEKDAY register (bit 0 = Sunday .. bit 6 = Saturday)
+ * into tm_wday (0..6). Invalid/zero masks safely return 0.
+ */
+static int8_t rx8025_weekday_to_tm_wday(uint8_t mask) {
+    mask &= 0x7F;
+    for (int8_t d = 0; d < 7; ++d) {
+        if (mask & (uint8_t)(1u << d)) {
+            return d;
+        }
+    }
+    return 0;
+}
+
+
+/**
  * Get RTC time information
  *
  * @param dt The DateTime object to save the result
@@ -1124,29 +1139,45 @@ bool get_rtc_time(DateTime * dt) {
         close_i2c_device(i2c_dev);
         return false;
     }
-    int sec = i2c_get(i2c_dev, I2C_VREG_RX8025_SEC);
-    int min = i2c_get(i2c_dev, I2C_VREG_RX8025_MIN);
-    int hour = i2c_get(i2c_dev, I2C_VREG_RX8025_HOUR);
-    int wday = i2c_get(i2c_dev, I2C_VREG_RX8025_WEEKDAY);
-    int day = i2c_get(i2c_dev, I2C_VREG_RX8025_DAY);
-    int month = i2c_get(i2c_dev, I2C_VREG_RX8025_MONTH);
-    int year = i2c_get(i2c_dev, I2C_VREG_RX8025_YEAR);
+
+    int sec = -1, min = -1, hour = -1, wday = -1, day = -1, month = -1, year = -1;
+    bool coherent = false;
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        int sec1 = i2c_get(i2c_dev, I2C_VREG_RX8025_SEC);
+        min = i2c_get(i2c_dev, I2C_VREG_RX8025_MIN);
+        hour = i2c_get(i2c_dev, I2C_VREG_RX8025_HOUR);
+        wday = i2c_get(i2c_dev, I2C_VREG_RX8025_WEEKDAY);
+        day = i2c_get(i2c_dev, I2C_VREG_RX8025_DAY);
+        month = i2c_get(i2c_dev, I2C_VREG_RX8025_MONTH);
+        year = i2c_get(i2c_dev, I2C_VREG_RX8025_YEAR);
+        int sec2 = i2c_get(i2c_dev, I2C_VREG_RX8025_SEC);
+
+        if (sec1 < 0 || min < 0 || hour < 0 || wday < 0 ||
+            day < 0 || month < 0 || year < 0 || sec2 < 0) {
+            break;
+        }
+        if (sec2 == sec1) {
+            sec = sec1;
+            coherent = true;
+            break;
+        }
+    }
+
     unlock_file(lock_fd);
     close_i2c_device(i2c_dev);
 
-    if (sec < 0 || min < 0 || hour < 0 || wday < 0 ||
-        day < 0 || month < 0 || year < 0) {
+    if (!coherent) {
         return false;
     }
 
-    dt->sec = bcd_to_dec(sec);
-    dt->min = bcd_to_dec(min);
-    dt->hour = bcd_to_dec(hour);
-    dt->wday = bcd_to_dec(wday) & 0x07;
-    dt->day = bcd_to_dec(day);
-    dt->month = bcd_to_dec(month);
-    dt->year = 2000 + bcd_to_dec(year);
-	return true;
+    dt->sec = bcd_to_dec((uint8_t)sec);
+    dt->min = bcd_to_dec((uint8_t)min);
+    dt->hour = bcd_to_dec((uint8_t)hour);
+    dt->wday = rx8025_weekday_to_tm_wday((uint8_t)wday);
+    dt->day = bcd_to_dec((uint8_t)day);
+    dt->month = bcd_to_dec((uint8_t)month);
+    dt->year = 2000 + bcd_to_dec((uint8_t)year);
+    return true;
 }
 
 
