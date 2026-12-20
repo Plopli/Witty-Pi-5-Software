@@ -73,7 +73,7 @@ test:
 	$(CC) $(TEST_CFLAGS) -I. -o tests/test_dst tests/test_dst.c wp5dst.c $(TEST_LDFLAGS)
 	./tests/test_dst
 	rm -f tests/test_dst
-	$(CC) $(TEST_CFLAGS) -Wno-sign-compare -I. -c wp5lib.c -o tests/wp5lib_test.o
+	$(CC) $(TEST_CFLAGS) -I. -c wp5lib.c -o tests/wp5lib_test.o
 	$(CC) $(TEST_CFLAGS) -I. -o tests/test_wp5lib tests/test_wp5lib.c tests/mock_wp5.c wp5dst.c tests/wp5lib_test.o $(TEST_LDFLAGS)
 	./tests/test_wp5lib
 	rm -f tests/test_wp5lib tests/wp5lib_test.o

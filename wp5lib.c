@@ -249,17 +249,18 @@ void print_sys_info(void) {
  * Print Raspberry Pi information
  */
 void print_pi_info(void) {
-    FILE *fp;
-    char model[256];
-    if ((fp = fopen("/proc/device-tree/model", "r")) && 
-        fread(model, 1, sizeof(model) - 1, fp)) {
-        model[255] = '\0';
-        print_log("Running on: %s\n", model);
+    FILE *fp = fopen("/proc/device-tree/model", "r");
+    if (fp != NULL) {
+        char model[256];
+        size_t n = fread(model, 1, sizeof(model) - 1, fp);
         fclose(fp);
-    } else {
-        print_log("Running on: Unknown Pi Model\n");
-        if (fp) fclose(fp);
+        if (n > 0) {
+            model[n] = '\0';
+            print_log("Running on: %s\n", model);
+            return;
+        }
     }
+    print_log("Running on: Unknown Pi Model\n");
 }
 
 
@@ -1658,7 +1659,7 @@ bool network_to_system_and_rtc(void) {
         return false;
     }
     
-    int i = 0;
+    size_t i = 0;
     date_ptr += 6;  // Skip "Date: "
     while (*date_ptr && *date_ptr != '\r' && i < sizeof(date_header) - 1) {
         date_header[i++] = *date_ptr++;
