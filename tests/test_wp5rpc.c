@@ -195,6 +195,26 @@ static void test_full_rpc_lifecycle(const char *sock_path, const char *pid_path,
     assert(strstr(json, "31.250") != NULL);
     free(json);
 
+    /* Single corrupted I2C_FW_ID glitch retries cleanly and keeps connected:true */
+    m.glitch_read_reg = I2C_FW_ID;
+    m.glitch_read_count = 1;
+    m.glitch_read_value = 0xFF;
+    assert(wp5rpc_get_status(sock_path, true, &json, &err) == 0);
+    free(json);
+    assert(wp5rpc_ping(sock_path, &json, &err) == 0);
+    assert(strstr(json, "\"connected\":true") != NULL);
+    free(json);
+
+    /* Unknown I2C_FW_ID fails status.get with -EIO and never drops cur_model */
+    uint8_t saved_fw_id = m.regs[I2C_FW_ID];
+    m.regs[I2C_FW_ID] = 0xFF;
+    assert(wp5rpc_get_status(sock_path, true, &json, &err) == -EIO);
+    assert(strcmp(err.code, "EIO") == 0);
+    m.regs[I2C_FW_ID] = saved_fw_id;
+    assert(wp5rpc_ping(sock_path, &json, &err) == 0);
+    assert(strstr(json, "\"connected\":true") != NULL);
+    free(json);
+
     /* 2. config, alarm, dst, rtc */
     Wp5ConfigValue cv = {.type = WP5_CFG_INT, .int_val = 33};
     assert(wp5rpc_set_config(sock_path, "power_cut_delay", &cv, &err) == 0);

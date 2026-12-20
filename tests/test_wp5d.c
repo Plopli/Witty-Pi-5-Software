@@ -500,6 +500,52 @@ static void test_ntp_boot_drift_and_shutdown_sync(const char *lock_path, const c
     mock_wp5_uninstall();
 }
 
+static void test_fw_id_glitch_recovers_and_does_not_rerun_boot_sync(const char *lock_path) {
+    MockWp5 m;
+    mock_wp5_init(&m);
+    m.lock_file_path = lock_path;
+    m.regs[I2C_CONF_DST_OFFSET] = 0;
+    struct tm valid_tm = {.tm_year = 2026 - 1900, .tm_mon = 5, .tm_mday = 15,
+                          .tm_hour = 12, .tm_min = 0, .tm_sec = 0, .tm_wday = 1};
+    mock_wp5_set_rtc_from_tm(&m, &valid_tm);
+    mock_wp5_install(&m);
+    set_log_mode(LOG_NONE);
+
+    DaemonTestCtx dt = {.mock = &m, .ntp_synced = false};
+    Wp5dRuntime rt = {
+        .i2c_dev = -1,
+        .cur_model = MODEL_UNKNOWN,
+        .rtc_sync_interval_sec = 0,
+        .rtc_drift_threshold_sec = 2,
+        .ntp_synced_fn = test_ntp_synced_fn,
+        .wall_time_fn = test_wall_time_fn,
+        .mono_ms_fn = test_mono_ms_fn,
+        .ctx = &dt,
+    };
+
+    bool should_exit = false;
+    run_hardware_tick(&rt, &should_exit);
+    assert(!should_exit);
+    assert(rt.cur_model == MODEL_WITTYPI_5);
+    assert(m.set_clock_called);
+
+    /* Clear boot-sync markers and inject a single corrupted I2C_FW_ID read on tick 2 */
+    m.set_clock_called = false;
+    unsigned int rtc_writes_before = m.reg_writes[I2C_VREG_RX8025_SEC];
+    m.glitch_read_reg = I2C_FW_ID;
+    m.glitch_read_count = 1;
+    m.glitch_read_value = 0xFF;
+
+    run_hardware_tick(&rt, &should_exit);
+    assert(!should_exit);
+    assert(rt.cur_model == MODEL_WITTYPI_5);
+    assert(!m.set_clock_called);
+    assert(m.reg_writes[I2C_VREG_RX8025_SEC] == rtc_writes_before);
+
+    if (rt.i2c_dev >= 0) close_i2c_device(rt.i2c_dev);
+    mock_wp5_uninstall();
+}
+
 int main(void) {
     char lock_path[64];
     char pid_path[64];
@@ -512,6 +558,7 @@ int main(void) {
     test_boot_rtc_sync_and_fd_reuse(lock_path, pid_path);
     test_shutdown_handshake(lock_path, pid_path);
     test_ntp_boot_drift_and_shutdown_sync(lock_path, pid_path);
+    test_fw_id_glitch_recovers_and_does_not_rerun_boot_sync(lock_path);
 
     unlink(pid_path);
     unlink(lock_path);

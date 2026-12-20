@@ -138,13 +138,18 @@ int wp5_read_status(int dev, Wp5StatusSnapshot *out) {
         return -EIO;
     }
 
-    int fw_id = i2c_get_impl(fd, I2C_FW_ID, false);
+    int fw_id = i2c_get(fd, I2C_FW_ID);
     if (fw_id < 0) {
         unlock_file(lock_fd);
         if (need_close) close_i2c_device(fd);
         return -EIO;
     }
     out->model = fw_id_to_model(fw_id);
+    if (out->model == MODEL_UNKNOWN) {
+        unlock_file(lock_fd);
+        if (need_close) close_i2c_device(fd);
+        return -EIO;
+    }
 
     int maj = i2c_get(fd, I2C_FW_VERSION_MAJOR);
     int min = i2c_get(fd, I2C_FW_VERSION_MINOR);

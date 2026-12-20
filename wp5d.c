@@ -89,7 +89,7 @@ static int detect_wittypi_model(int i2c_dev) {
         return MODEL_UNKNOWN;
     }
 
-    int fw_id = i2c_get_impl(i2c_dev, I2C_FW_ID, false);
+    int fw_id = i2c_get(i2c_dev, I2C_FW_ID);
     switch (fw_id) {
         case FW_ID_WITTYPI_5:
             return MODEL_WITTYPI_5;

@@ -548,7 +548,9 @@ int wp5d_api_dispatch_line(const char *line, size_t len, const Wp5dAuthConfig *a
             }
             rt->cached_status = snap;
             rt->has_cached_status = true;
-            rt->cur_model = snap.model;
+            if (snap.model > MODEL_UNKNOWN) {
+                rt->cur_model = snap.model;
+            }
         }
         begin_ok(out, id_raw, id_len);
         append_status(out, &rt->cached_status);
