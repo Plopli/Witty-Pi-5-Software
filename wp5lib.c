@@ -640,14 +640,21 @@ bool i2c_set_impl(
 
     /*
      * Non-validated writes may target command or stream registers.
-     * Do not replay them automatically because a failed transaction
-     * may already have been partially accepted by the slave.
+     * Retry transient NACKs (e.g. RP2350 ~20 ms flash-write pauses) until the
+     * raw write is ACKed or the retry deadline expires, but never perform a
+     * readback validation or replay an already-ACKed write.
      */
     if (!validate) {
         bool success = false;
+        int last_write_errno = 0;
+        uint64_t deadline_ms = monotonic_ms() + I2C_RETRY_TIMEOUT_MS;
 
-        int lock_fd = lock_file();
-        if (lock_fd >= 0) {
+        while (true) {
+            int lock_fd = lock_file();
+            if (lock_fd < 0) {
+                break;
+            }
+
             bool write_ok = i2c_write_register_unlocked(
                 i2c_dev,
                 index,
@@ -660,13 +667,24 @@ bool i2c_set_impl(
 
             if (write_ok) {
                 success = true;
-            } else {
-                print_log(
-                    "i2c_set: failed to write Reg%d: %s\n",
-                    index,
-                    strerror(write_errno)
-                );
+                break;
             }
+
+            last_write_errno = write_errno;
+            if (monotonic_ms() >= deadline_ms) {
+                break;
+            }
+
+            wp5_sleep_us(I2C_RETRY_DELAY_US);
+        }
+
+        if (!success && last_write_errno != 0) {
+            print_log(
+                "i2c_set: failed to write Reg%d within %d ms: %s\n",
+                index,
+                I2C_RETRY_TIMEOUT_MS,
+                strerror(last_write_errno)
+            );
         }
 
         if (need_to_close) {

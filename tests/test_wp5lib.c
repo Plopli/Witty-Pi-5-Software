@@ -208,12 +208,26 @@ static void test_i2c_transport(const char *lock_path) {
     assert(errno == EREMOTEIO);
     assert(m.reg_reads[I2C_ADMIN_DOWNLOAD] == 1);
 
-    /* TODO(phase2-bugfix): i2c_set_impl(..., false) does not retry transient NACKs (e.g. RP2350 ~20 ms flash pause) */
-    m.write_nack_count = 1;
-    m.write_nack_errno = EREMOTEIO;
+    /* i2c_set_impl(..., false): retries transient 20 ms NACK window without
+     * readback validation, and fails cleanly after 3000 ms virtual timeout. */
+    m.now_monotonic_us = 4000000ULL;
+    m.nack_until_us = m.now_monotonic_us + 20000ULL;
+    m.nack_window_errno = EREMOTEIO;
+    m.reg_reads[I2C_ADMIN_UPLOAD] = 0;
     m.reg_writes[I2C_ADMIN_UPLOAD] = 0;
-    assert(!i2c_set_impl(-1, I2C_ADMIN_UPLOAD, 'A', false));
-    assert(m.reg_writes[I2C_ADMIN_UPLOAD] == 1);
+    m.upload_len = 0;
+    assert(i2c_set_impl(-1, I2C_ADMIN_UPLOAD, 'A', false));
+    assert(m.now_monotonic_us >= 4020000ULL);
+    assert(m.reg_writes[I2C_ADMIN_UPLOAD] >= 2);
+    assert(m.reg_reads[I2C_ADMIN_UPLOAD] == 0);
+    assert(m.upload_len == 1 && m.upload_buf[0] == 'A');
+
+    m.now_monotonic_us = 5000000ULL;
+    m.nack_until_us = m.now_monotonic_us + 5000000ULL;
+    m.reg_reads[I2C_ADMIN_UPLOAD] = 0;
+    assert(!i2c_set_impl(-1, I2C_ADMIN_UPLOAD, 'B', false));
+    assert(m.now_monotonic_us - 5000000ULL >= 3000000ULL);
+    assert(m.reg_reads[I2C_ADMIN_UPLOAD] == 0);
 
     mock_wp5_uninstall();
 }
