@@ -54,8 +54,11 @@ debpkg: wp5d wp5
 wp5: wp5.c wp5lib.o wp5dst.o
 	$(CC) $(CFLAGS) -o wp5 wp5.c wp5lib.o wp5dst.o
 
-wp5d: wp5d.c wp5lib.o wp5dst.o wp5ops.o wp5proto.o wp5d_api.o
-	$(CC) $(CFLAGS) -o wp5d wp5d.c wp5lib.o wp5dst.o wp5ops.o wp5proto.o wp5d_api.o -lm
+wp5d: wp5d.c wp5lib.o wp5dst.o wp5ops.o wp5proto.o wp5d_api.o wp5rpc.o
+	$(CC) $(CFLAGS) -o wp5d wp5d.c wp5lib.o wp5dst.o wp5ops.o wp5proto.o wp5d_api.o wp5rpc.o -lm
+
+wp5rpc.o: wp5rpc.c wp5rpc.h wp5d_api.h wp5ops.h wp5proto.h wp5lib.h wp5dst.h
+	$(CC) $(CFLAGS) -c wp5rpc.c -o wp5rpc.o
 
 wp5d_api.o: wp5d_api.c wp5d_api.h wp5ops.h wp5proto.h wp5lib.h wp5dst.h
 	$(CC) $(CFLAGS) -c wp5d_api.c -o wp5d_api.o
@@ -81,8 +84,8 @@ clean:
 	rm -f debpkg/lib/systemd/system/wp5d_reboot.service
 	rm -f wp5
 	rm -f wp5d
-	rm -f wp5lib.o wp5dst.o wp5ops.o wp5proto.o wp5d_api.o
-	rm -f tests/test_dst tests/test_wp5lib tests/test_wp5d tests/test_wp5ops tests/test_wp5proto tests/wp5lib_test.o tests/wp5ops_test.o tests/wp5proto_test.o tests/wp5d_api_test.o
+	rm -f wp5lib.o wp5dst.o wp5ops.o wp5proto.o wp5d_api.o wp5rpc.o
+	rm -f tests/test_dst tests/test_wp5lib tests/test_wp5d tests/test_wp5ops tests/test_wp5proto tests/wp5lib_test.o tests/wp5ops_test.o tests/wp5proto_test.o tests/wp5d_api_test.o tests/wp5rpc_test.o
 
 # Host-side tests; do not require Raspberry Pi hardware or an I2C adapter.
 SANITIZE ?= 1
@@ -106,10 +109,11 @@ test:
 	$(CC) $(TEST_CFLAGS) -I. -c wp5ops.c -o tests/wp5ops_test.o
 	$(CC) $(TEST_CFLAGS) -I. -c wp5proto.c -o tests/wp5proto_test.o
 	$(CC) $(TEST_CFLAGS) -I. -c wp5d_api.c -o tests/wp5d_api_test.o
-	$(CC) $(TEST_CFLAGS) -I. -o tests/test_wp5d tests/test_wp5d.c tests/mock_wp5.c wp5dst.c tests/wp5lib_test.o tests/wp5ops_test.o tests/wp5proto_test.o tests/wp5d_api_test.o -lm $(TEST_LDFLAGS)
+	$(CC) $(TEST_CFLAGS) -I. -c wp5rpc.c -o tests/wp5rpc_test.o
+	$(CC) $(TEST_CFLAGS) -I. -o tests/test_wp5d tests/test_wp5d.c tests/mock_wp5.c wp5dst.c tests/wp5lib_test.o tests/wp5ops_test.o tests/wp5proto_test.o tests/wp5d_api_test.o tests/wp5rpc_test.o -lm $(TEST_LDFLAGS)
 	./tests/test_wp5d
 	$(CC) $(TEST_CFLAGS) -I. -o tests/test_wp5ops tests/test_wp5ops.c tests/mock_wp5.c wp5dst.c tests/wp5lib_test.o tests/wp5ops_test.o $(TEST_LDFLAGS)
 	./tests/test_wp5ops
 	$(CC) $(TEST_CFLAGS) -I. -o tests/test_wp5proto tests/test_wp5proto.c tests/wp5proto_test.o -lm $(TEST_LDFLAGS)
 	./tests/test_wp5proto
-	rm -f tests/test_wp5lib tests/test_wp5d tests/test_wp5ops tests/test_wp5proto tests/wp5lib_test.o tests/wp5ops_test.o tests/wp5proto_test.o tests/wp5d_api_test.o
+	rm -f tests/test_wp5lib tests/test_wp5d tests/test_wp5ops tests/test_wp5proto tests/wp5lib_test.o tests/wp5ops_test.o tests/wp5proto_test.o tests/wp5d_api_test.o tests/wp5rpc_test.o

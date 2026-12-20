@@ -13,6 +13,7 @@
 
 #include "wp5d_api.h"
 #include "wp5lib.h"
+#include "wp5rpc.h"
 
 
 #define ADMIN_TURN_RPI_OFF      1
@@ -198,12 +199,24 @@ static int wp5d_main_impl(int argc, char *argv[], const Wp5dConfig *cfg) {
     }
 
     /* Process --poweroff and --reboot BEFORE touching PID file or signaling
-     * any running wp5d daemon instance. */
-    if (do_poweroff) {
-        return i2c_set(-1, I2C_ADMIN_SHUTDOWN, ADMIN_RPI_POWERING_OFF) ? 0 : 1;
-    }
-    if (do_reboot) {
-        return i2c_set(-1, I2C_ADMIN_SHUTDOWN, ADMIN_RPI_REBOOTING) ? 0 : 1;
+     * any running wp5d daemon instance. Try the daemon Unix socket first so a
+     * live wp5d serializes the I2C write; fall back to direct I2C only when
+     * the socket is unavailable (e.g., late systemd shutdown). */
+    if (do_poweroff || do_reboot) {
+        const char *action = do_reboot ? "reboot" : "poweroff";
+        uint8_t code = do_reboot ? ADMIN_RPI_REBOOTING : ADMIN_RPI_POWERING_OFF;
+        if (!disable_socket) {
+            Wp5RpcError rpc_err;
+            int rrc = wp5rpc_notify_power(sock_path, action, &rpc_err);
+            if (rrc == 0) {
+                return 0;
+            }
+            if (!rpc_err.is_transport_error) {
+                print_log("power.notify failed: %s (%s)\n", rpc_err.code, rpc_err.message);
+                return 1;
+            }
+        }
+        return i2c_set(-1, I2C_ADMIN_SHUTDOWN, code) ? 0 : 1;
     }
 
     /* Resolve write-group auth before starting daemon */
