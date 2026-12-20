@@ -1,0 +1,18 @@
+#!/bin/sh
+set -e
+
+case "$1" in
+    remove|purge)
+        if [ -d /run/systemd/system ]; then
+            systemctl daemon-reload || true
+        fi
+        ;;
+esac
+
+if [ "$1" = "purge" ]; then
+    rm -f /var/log/wp5d.log /var/log/wp5d.log.* \
+          /run/wp5d/wp5d.sock /run/wp5d.pid \
+          /var/lock/wittypi5_i2c.lock /var/lock/wittypi5_app.lock
+fi
+
+exit 0

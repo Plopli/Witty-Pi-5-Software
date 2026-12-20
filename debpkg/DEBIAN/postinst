@@ -1,15 +1,18 @@
 #!/bin/sh
 set -e
-chmod 544 /usr/bin/wp5d
-chmod 544 /usr/bin/wp5
 
-systemctl daemon-reload
-systemctl enable wp5d.service
-systemctl enable wp5d_poweroff.service
-systemctl enable wp5d_reboot.service
+if ! getent group wittypi >/dev/null 2>&1; then
+    groupadd --system wittypi
+fi
 
-echo 'Starting Witty Pi 5 daemon...'
-systemctl stop wp5d.service
-systemctl start wp5d.service
-echo 'Done'
+chmod 755 /usr/bin/wp5d /usr/bin/wp5 /usr/bin/wp5ctl
+
+if [ -d /run/systemd/system ]; then
+    systemctl daemon-reload
+    systemctl enable wp5d.service wp5d_poweroff.service wp5d_reboot.service
+    echo 'Starting Witty Pi 5 daemon...'
+    systemctl restart wp5d.service
+    echo 'Done'
+fi
+
 exit 0

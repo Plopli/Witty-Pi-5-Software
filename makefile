@@ -26,24 +26,32 @@ DEB_FILE := wp5_$(SOFTWARE_VERSION)-1_$(DEB_ARCH).deb
 
 .PHONY: all clean debpkg test
 
-all: wp5d wp5 debpkg
+all: wp5d wp5 wp5ctl debpkg
 
-debpkg: wp5d wp5
+debpkg: wp5d wp5 wp5ctl
 	@set -eu; \
 	STAGE_DIR="$$(mktemp -d /tmp/wp5-debpkg.XXXXXX)"; \
 	trap 'rm -rf "$$STAGE_DIR"' EXIT; \
-	mkdir -p "$$STAGE_DIR/DEBIAN" "$$STAGE_DIR/usr/bin" "$$STAGE_DIR/lib/systemd/system"; \
-	cp debpkg/DEBIAN/control debpkg/DEBIAN/install debpkg/DEBIAN/postinst "$$STAGE_DIR/DEBIAN/"; \
-	cp wp5d wp5 "$$STAGE_DIR/usr/bin/"; \
+	mkdir -p "$$STAGE_DIR/DEBIAN" "$$STAGE_DIR/usr/bin" "$$STAGE_DIR/lib/systemd/system" \
+		"$$STAGE_DIR/etc/default" "$$STAGE_DIR/etc/logrotate.d"; \
+	cp debpkg/DEBIAN/control debpkg/DEBIAN/install debpkg/DEBIAN/conffiles \
+		debpkg/DEBIAN/postinst debpkg/DEBIAN/prerm debpkg/DEBIAN/postrm "$$STAGE_DIR/DEBIAN/"; \
+	cp wp5d wp5 wp5ctl "$$STAGE_DIR/usr/bin/"; \
 	cp wp5d.service wp5d_poweroff.service wp5d_reboot.service "$$STAGE_DIR/lib/systemd/system/"; \
-	chmod 0755 "$$STAGE_DIR" "$$STAGE_DIR/DEBIAN" "$$STAGE_DIR/DEBIAN/postinst" \
-		"$$STAGE_DIR/usr" "$$STAGE_DIR/usr/bin" "$$STAGE_DIR/usr/bin/wp5d" "$$STAGE_DIR/usr/bin/wp5" \
-		"$$STAGE_DIR/lib" "$$STAGE_DIR/lib/systemd" "$$STAGE_DIR/lib/systemd/system"; \
-	chmod 0644 "$$STAGE_DIR/DEBIAN/control" "$$STAGE_DIR/DEBIAN/install" \
-		"$$STAGE_DIR/lib/systemd/system/"*.service; \
+	cp debpkg/etc/default/wp5d "$$STAGE_DIR/etc/default/wp5d"; \
+	cp debpkg/etc/logrotate.d/wp5d "$$STAGE_DIR/etc/logrotate.d/wp5d"; \
+	chmod 0755 "$$STAGE_DIR" "$$STAGE_DIR/DEBIAN" \
+		"$$STAGE_DIR/DEBIAN/postinst" "$$STAGE_DIR/DEBIAN/prerm" "$$STAGE_DIR/DEBIAN/postrm" \
+		"$$STAGE_DIR/usr" "$$STAGE_DIR/usr/bin" \
+		"$$STAGE_DIR/usr/bin/wp5d" "$$STAGE_DIR/usr/bin/wp5" "$$STAGE_DIR/usr/bin/wp5ctl" \
+		"$$STAGE_DIR/lib" "$$STAGE_DIR/lib/systemd" "$$STAGE_DIR/lib/systemd/system" \
+		"$$STAGE_DIR/etc" "$$STAGE_DIR/etc/default" "$$STAGE_DIR/etc/logrotate.d"; \
+	chmod 0644 "$$STAGE_DIR/DEBIAN/control" "$$STAGE_DIR/DEBIAN/install" "$$STAGE_DIR/DEBIAN/conffiles" \
+		"$$STAGE_DIR/lib/systemd/system/"*.service \
+		"$$STAGE_DIR/etc/default/wp5d" "$$STAGE_DIR/etc/logrotate.d/wp5d"; \
 	sed -i 's/^Version:.*/Version: $(SOFTWARE_VERSION)/' "$$STAGE_DIR/DEBIAN/control"; \
 	sed -i 's/^Architecture:.*/Architecture: $(DEB_ARCH)/' "$$STAGE_DIR/DEBIAN/control"; \
-	size_kb=$$(du -sk "$$STAGE_DIR/usr" "$$STAGE_DIR/lib" | awk '{sum += $$1} END {print sum + 0}'); \
+	size_kb=$$(du -sk "$$STAGE_DIR/usr" "$$STAGE_DIR/lib" "$$STAGE_DIR/etc" | awk '{sum += $$1} END {print sum + 0}'); \
 	if grep -q '^Installed-Size:' "$$STAGE_DIR/DEBIAN/control"; then \
 		sed -i "s/^Installed-Size:.*/Installed-Size: $$size_kb/" "$$STAGE_DIR/DEBIAN/control"; \
 	else \

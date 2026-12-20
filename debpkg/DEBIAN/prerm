@@ -1,0 +1,13 @@
+#!/bin/sh
+set -e
+
+case "$1" in
+    remove|deconfigure)
+        if [ -d /run/systemd/system ]; then
+            systemctl stop wp5d.service || true
+            systemctl disable wp5d.service wp5d_poweroff.service wp5d_reboot.service || true
+        fi
+        ;;
+esac
+
+exit 0
