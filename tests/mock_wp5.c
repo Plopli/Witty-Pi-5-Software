@@ -76,7 +76,8 @@ static void prepare_download_chunk(MockWp5 *m) {
             size_t max_c = m->download_chunk_size ? m->download_chunk_size : 64;
             if (max_c > MOCK_WP5_MAX_FILE_SIZE) max_c = MOCK_WP5_MAX_FILE_SIZE;
             chunk_len = rem < max_c ? rem : max_c;
-            src = f->data + m->active_dl_offset;
+            const uint8_t *base = f->ext_data ? f->ext_data : f->data;
+            src = base + m->active_dl_offset;
             m->active_dl_offset += chunk_len;
         } else {
             m->active_dl_eof_sent = true;
@@ -576,9 +577,35 @@ bool mock_wp5_add_file_in_dir(MockWp5 *m, uint8_t dir, const char *name, const u
     m->files[idx].active = active;
     m->files[idx].dir = dir;
     snprintf(m->files[idx].name, sizeof(m->files[idx].name), "%s", name);
+    m->files[idx].ext_data = NULL;
     if (size > 0 && data != NULL) {
         memcpy(m->files[idx].data, data, size);
     }
+    m->files[idx].size = size;
+    return true;
+}
+
+bool mock_wp5_add_ext_file_in_dir(MockWp5 *m, uint8_t dir, const char *name, const uint8_t *data, size_t size, bool active) {
+    if (!name || (size > 0 && !data) || strlen(name) >= MOCK_WP5_MAX_NAME_LEN) {
+        return false;
+    }
+    int idx = find_file_index_in_dir(m, dir, name);
+    if (idx < 0) {
+        for (int i = 0; i < MOCK_WP5_MAX_FILES; ++i) {
+            if (!m->files[i].used) {
+                idx = i;
+                break;
+            }
+        }
+    }
+    if (idx < 0) {
+        return false;
+    }
+    m->files[idx].used = true;
+    m->files[idx].active = active;
+    m->files[idx].dir = dir;
+    snprintf(m->files[idx].name, sizeof(m->files[idx].name), "%s", name);
+    m->files[idx].ext_data = data;
     m->files[idx].size = size;
     return true;
 }

@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include <assert.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <grp.h>
 #include <pthread.h>
 #include <signal.h>
@@ -459,6 +460,100 @@ static void test_auth_matrix(const char *sock_path, const char *pid_path, const 
     mock_wp5_uninstall();
 }
 
+typedef struct {
+    int fd;
+    const char *payload;
+    size_t len;
+    int rc;
+} BigWriterArg;
+
+static void *big_writer_thread(void *p) {
+    BigWriterArg *a = (BigWriterArg *)p;
+    a->rc = wp5_proto_write_line(a->fd, a->payload, a->len);
+    close(a->fd);
+    return NULL;
+}
+
+static void test_large_log_download_256kib(const char *sock_path, const char *pid_path, const char *lock_path) {
+    /* 1. Direct non-blocking AF_UNIX write/read across small SO_SNDBUF (384 KiB payload) */
+    int sv[2];
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+    int flags = fcntl(sv[0], F_GETFL, 0);
+    assert(flags >= 0 && fcntl(sv[0], F_SETFL, flags | O_NONBLOCK) == 0);
+    int sndbuf = 16384;
+    (void)setsockopt(sv[0], SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof(sndbuf));
+
+    const size_t wire_len = 384 * 1024;
+    char *wire_buf = (char *)malloc(wire_len + 1);
+    assert(wire_buf != NULL);
+    for (size_t i = 0; i < wire_len; ++i) {
+        wire_buf[i] = (char)('A' + (i % 26));
+    }
+    wire_buf[wire_len] = '\0';
+
+    BigWriterArg wa = {.fd = sv[0], .payload = wire_buf, .len = wire_len, .rc = -999};
+    pthread_t wth;
+    assert(pthread_create(&wth, NULL, big_writer_thread, &wa) == 0);
+
+    char *got_line = NULL;
+    size_t got_len = 0;
+    assert(wp5_proto_read_line(sv[1], &got_line, &got_len, WP5_PROTO_MAX_RESP_BYTES) == 0);
+    close(sv[1]);
+    assert(pthread_join(wth, NULL) == 0);
+    assert(wa.rc == 0);
+    assert(got_len == wire_len && memcmp(got_line, wire_buf, wire_len) == 0);
+    free(got_line);
+    free(wire_buf);
+
+    /* 2. End-to-end 256 KiB /log/WittyPi5.log download (~350 KiB base64 JSON > SO_SNDBUF) */
+    const size_t log_size = 256 * 1024;
+    uint8_t *big_log = (uint8_t *)malloc(log_size);
+    assert(big_log != NULL);
+    size_t pos = 0;
+    unsigned int seq = 0;
+    while (pos < log_size) {
+        char line[64];
+        int n = snprintf(line, sizeof(line), "[2026-12-20 20:00:%02u] Soak line #%06u OK\n",
+                         seq % 60u, seq);
+        seq++;
+        size_t copy = (size_t)n;
+        if (pos + copy > log_size) copy = log_size - pos;
+        memcpy(big_log + pos, line, copy);
+        pos += copy;
+    }
+
+    MockWp5 m;
+    mock_wp5_init(&m);
+    m.lock_file_path = lock_path;
+    m.download_chunk_size = 4000;
+    assert(mock_wp5_add_ext_file_in_dir(&m, DIRECTORY_LOG, "WittyPi5.log", big_log, log_size, false));
+    mock_wp5_install(&m);
+    set_log_mode(LOG_NONE);
+
+    ServerThreadArg arg = {
+        .sock_path = sock_path,
+        .pid_path = pid_path,
+        .lock_path = lock_path,
+        .mock = &m,
+        .tick_ms = 60000,
+        .has_auth = true,
+        .auth = {.write_group_enabled = false, .write_gid = 0},
+    };
+    pthread_t th;
+    start_server(&th, &arg);
+
+    Wp5RpcError err;
+    uint8_t *dl = NULL;
+    size_t dl_len = 0;
+    assert(wp5rpc_download_log(sock_path, NULL, &dl, &dl_len, &err) == 0);
+    assert(dl_len == log_size && memcmp(dl, big_log, log_size) == 0);
+    free(dl);
+
+    stop_server(th, &arg);
+    mock_wp5_uninstall();
+    free(big_log);
+}
+
 int main(void) {
     char sock_path[64], pid_path[64], lock_path[64];
     make_temp_path(sock_path, sizeof(sock_path), "/tmp/wp5rpc_sock_XXXXXX");
@@ -468,6 +563,7 @@ int main(void) {
 
     test_full_rpc_lifecycle(sock_path, pid_path, lock_path);
     test_auth_matrix(sock_path, pid_path, lock_path);
+    test_large_log_download_256kib(sock_path, pid_path, lock_path);
 
     unlink(sock_path);
     unlink(pid_path);

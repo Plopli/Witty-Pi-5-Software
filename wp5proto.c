@@ -5,13 +5,16 @@
 #include <errno.h>
 #include <limits.h>
 #include <math.h>
+#include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <time.h>
 #include <unistd.h>
 
-#define WP5_JSON_MAX_DEPTH 32
+#define WP5_JSON_MAX_DEPTH         32
+#define WP5_PROTO_WRITE_TIMEOUT_MS 10000
 
 /* --------------------------------------------------------------------------
  * Base64 (RFC 4648 strict)
@@ -624,6 +627,12 @@ bool wp5_json_array_next(const char *arr, size_t arr_len, size_t *cursor,
  * Bounded NDJSON framing
  * -------------------------------------------------------------------------- */
 
+static uint64_t proto_mono_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)ts.tv_nsec / 1000000ULL;
+}
+
 static ssize_t write_chunk(int fd, const char *buf, size_t len) {
     while (true) {
         ssize_t n = send(fd, buf, len, MSG_NOSIGNAL);
@@ -637,29 +646,73 @@ static ssize_t write_chunk(int fd, const char *buf, size_t len) {
     }
 }
 
-int wp5_proto_write_line(int fd, const char *json, size_t len) {
-    if (fd < 0 || (!json && len > 0)) return -EINVAL;
+static int write_all_deadline(int fd, const char *buf, size_t len, uint64_t deadline_ms) {
     size_t off = 0;
     while (off < len) {
-        ssize_t n = write_chunk(fd, json + off, len - off);
-        if (n <= 0) return n < 0 ? -errno : -EIO;
-        off += (size_t)n;
+        ssize_t n = write_chunk(fd, buf + off, len - off);
+        if (n > 0) {
+            off += (size_t)n;
+            continue;
+        }
+        if (n == 0) {
+            return -EIO;
+        }
+        int e = errno;
+        if (e == EAGAIN || e == EWOULDBLOCK) {
+            uint64_t now = proto_mono_ms();
+            if (now >= deadline_ms) {
+                return -ETIMEDOUT;
+            }
+            uint64_t diff = deadline_ms - now;
+            int rem = (diff > (uint64_t)INT_MAX) ? INT_MAX : (int)diff;
+            struct pollfd pfd = {.fd = fd, .events = POLLOUT, .revents = 0};
+            int prc = poll(&pfd, 1, rem);
+            if (prc < 0) {
+                if (errno == EINTR) continue;
+                return -errno;
+            }
+            if (prc == 0) {
+                return -ETIMEDOUT;
+            }
+            if ((pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) &&
+                !(pfd.revents & POLLOUT)) {
+                return -EPIPE;
+            }
+            continue;
+        }
+        return -e;
     }
-    ssize_t nl = write_chunk(fd, "\n", 1);
-    if (nl != 1) return nl < 0 ? -errno : -EIO;
     return 0;
 }
 
-int wp5_proto_read_line(int fd, char **out_line, size_t *out_len, size_t max_bytes) {
-    if (fd < 0 || !out_line || !out_len || max_bytes == 0) return -EINVAL;
-    *out_line = NULL;
-    *out_len = 0;
+int wp5_proto_write_line(int fd, const char *json, size_t len) {
+    if (fd < 0 || (!json && len > 0)) return -EINVAL;
+    uint64_t deadline_ms = proto_mono_ms() + WP5_PROTO_WRITE_TIMEOUT_MS;
+    int rc = write_all_deadline(fd, json, len, deadline_ms);
+    if (rc != 0) return rc;
+    return write_all_deadline(fd, "\n", 1, deadline_ms);
+}
 
-    size_t cap = max_bytes < 512 ? max_bytes + 1 : 512;
-    size_t len = 0;
-    char *buf = (char *)malloc(cap);
-    if (!buf) return -ENOMEM;
+static bool read_buf_reserve(char **buf, size_t *cap, size_t needed, size_t max_cap) {
+    if (needed <= *cap) return true;
+    size_t new_cap = *cap ? *cap : 512;
+    while (new_cap < needed) {
+        if (new_cap > max_cap / 2) {
+            new_cap = max_cap;
+            break;
+        }
+        new_cap *= 2;
+    }
+    if (new_cap < needed) new_cap = needed;
+    char *nb = (char *)realloc(*buf, new_cap);
+    if (!nb) return false;
+    *buf = nb;
+    *cap = new_cap;
+    return true;
+}
 
+static int read_line_byte_fallback(int fd, char **buf, size_t *cap, size_t *len,
+                                   char **out_line, size_t *out_len, size_t max_bytes) {
     while (true) {
         char ch = 0;
         ssize_t n;
@@ -669,6 +722,83 @@ int wp5_proto_read_line(int fd, char **out_line, size_t *out_len, size_t max_byt
 
         if (n < 0) {
             int e = errno;
+            free(*buf);
+            *buf = NULL;
+            return (e == EAGAIN || e == EWOULDBLOCK) ? -ETIMEDOUT : -e;
+        }
+        if (n == 0) {
+            if (*len == 0) {
+                free(*buf);
+                *buf = NULL;
+                return 1; /* Clean EOF */
+            }
+            (*buf)[*len] = '\0';
+            *out_line = *buf;
+            *out_len = *len;
+            return 0;
+        }
+        if (ch == '\n') {
+            (*buf)[*len] = '\0';
+            *out_line = *buf;
+            *out_len = *len;
+            return 0;
+        }
+        if (*len >= max_bytes) {
+            free(*buf);
+            *buf = NULL;
+            return -EMSGSIZE;
+        }
+        if (!read_buf_reserve(buf, cap, *len + 2, max_bytes + 1)) {
+            free(*buf);
+            *buf = NULL;
+            return -ENOMEM;
+        }
+        (*buf)[(*len)++] = ch;
+    }
+}
+
+static int recv_exact(int fd, char *dst, size_t count) {
+    size_t got = 0;
+    while (got < count) {
+        ssize_t n;
+        do {
+            n = recv(fd, dst + got, count - got, 0);
+        } while (n < 0 && errno == EINTR);
+        if (n < 0) {
+            int e = errno;
+            return (e == EAGAIN || e == EWOULDBLOCK) ? -ETIMEDOUT : -e;
+        }
+        if (n == 0) {
+            return -EIO;
+        }
+        got += (size_t)n;
+    }
+    return 0;
+}
+
+int wp5_proto_read_line(int fd, char **out_line, size_t *out_len, size_t max_bytes) {
+    if (fd < 0 || !out_line || !out_len || max_bytes == 0) return -EINVAL;
+    *out_line = NULL;
+    *out_len = 0;
+
+    size_t max_cap = (max_bytes < SIZE_MAX) ? max_bytes + 1 : SIZE_MAX;
+    size_t cap = max_bytes < 512 ? max_cap : 512;
+    size_t len = 0;
+    char *buf = (char *)malloc(cap);
+    if (!buf) return -ENOMEM;
+
+    char tmp[4096];
+    while (true) {
+        ssize_t n;
+        do {
+            n = recv(fd, tmp, sizeof(tmp), MSG_PEEK);
+        } while (n < 0 && errno == EINTR);
+
+        if (n < 0) {
+            int e = errno;
+            if (e == ENOTSOCK) {
+                return read_line_byte_fallback(fd, &buf, &cap, &len, out_line, out_len, max_bytes);
+            }
             free(buf);
             return (e == EAGAIN || e == EWOULDBLOCK) ? -ETIMEDOUT : -e;
         }
@@ -682,28 +812,49 @@ int wp5_proto_read_line(int fd, char **out_line, size_t *out_len, size_t max_byt
             *out_len = len;
             return 0;
         }
-        if (ch == '\n') {
+
+        const char *nl = (const char *)memchr(tmp, '\n', (size_t)n);
+        if (nl != NULL) {
+            size_t nl_idx = (size_t)(nl - tmp);
+            if (nl_idx > max_bytes - len) {
+                free(buf);
+                return -EMSGSIZE;
+            }
+            if (!read_buf_reserve(&buf, &cap, len + nl_idx + 1, max_cap)) {
+                free(buf);
+                return -ENOMEM;
+            }
+            int drc = recv_exact(fd, tmp, nl_idx + 1);
+            if (drc != 0) {
+                free(buf);
+                return drc;
+            }
+            if (nl_idx > 0) {
+                memcpy(buf + len, tmp, nl_idx);
+                len += nl_idx;
+            }
             buf[len] = '\0';
             *out_line = buf;
             *out_len = len;
             return 0;
         }
-        if (len >= max_bytes) {
+
+        size_t chunk = (size_t)n;
+        if (chunk > max_bytes - len) {
             free(buf);
             return -EMSGSIZE;
         }
-        if (len + 1 >= cap) {
-            size_t new_cap = cap * 2;
-            if (new_cap > max_bytes + 1) new_cap = max_bytes + 1;
-            char *nb = (char *)realloc(buf, new_cap);
-            if (!nb) {
-                free(buf);
-                return -ENOMEM;
-            }
-            buf = nb;
-            cap = new_cap;
+        if (!read_buf_reserve(&buf, &cap, len + chunk + 1, max_cap)) {
+            free(buf);
+            return -ENOMEM;
         }
-        buf[len++] = ch;
+        int drc = recv_exact(fd, tmp, chunk);
+        if (drc != 0) {
+            free(buf);
+            return drc;
+        }
+        memcpy(buf + len, tmp, chunk);
+        len += chunk;
     }
 }
 
