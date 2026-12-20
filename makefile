@@ -1,5 +1,6 @@
 CC := gcc
-DPKG := dpkg
+CFLAGS ?= -std=gnu11 -O2 -Wall -Wextra
+DPKG ?= dpkg-deb --root-owner-group
 
 WP5LIB_HEADER := wp5lib.h
 CONTROL_FILE := debpkg/DEBIAN/control
@@ -9,41 +10,58 @@ VERSION_MINOR := $(shell awk '/^[[:space:]]*#define[[:space:]]+SOFTWARE_VERSION_
 VERSION_PATCH := $(shell awk '/^[[:space:]]*#define[[:space:]]+SOFTWARE_VERSION_PATCH[[:space:]]+/ {print $$NF; exit}' $(WP5LIB_HEADER))
 
 SOFTWARE_VERSION := $(VERSION_MAJOR).$(VERSION_MINOR).$(VERSION_PATCH)
-DEB_FILE := wp5_$(SOFTWARE_VERSION)-1_arm64.deb
+
+TARGET_MACHINE := $(shell $(CC) -dumpmachine 2>/dev/null)
+ifeq ($(patsubst aarch64%,,$(TARGET_MACHINE)),)
+DEB_ARCH ?= arm64
+else ifeq ($(patsubst x86_64%,,$(TARGET_MACHINE)),)
+DEB_ARCH ?= amd64
+else ifeq ($(patsubst arm%,,$(TARGET_MACHINE)),)
+DEB_ARCH ?= armhf
+else
+DEB_ARCH ?= $(shell dpkg --print-architecture)
+endif
+
+DEB_FILE := wp5_$(SOFTWARE_VERSION)-1_$(DEB_ARCH).deb
 
 .PHONY: all clean debpkg test
 
 all: wp5d wp5 debpkg
 
-debpkg: wp5lib wp5d wp5
-	cp wp5d debpkg/usr/bin/wp5d
-	cp wp5 debpkg/usr/bin/wp5
-
-	cp wp5d.service debpkg/lib/systemd/system/wp5d.service
-	cp wp5d_poweroff.service debpkg/lib/systemd/system/wp5d_poweroff.service
-	cp wp5d_reboot.service debpkg/lib/systemd/system/wp5d_reboot.service
-
-	chmod 755 debpkg/DEBIAN/postinst
-	sed -i 's/^Version:.*/Version: $(SOFTWARE_VERSION)/' $(CONTROL_FILE)
-	@size_kb=$$(find debpkg -mindepth 1 -maxdepth 1 ! -name DEBIAN -exec du -sk {} + 2>/dev/null | awk '{sum += $$1} END {print sum + 0}'); \
-	if grep -q '^Installed-Size:' $(CONTROL_FILE); then \
-		sed -i "s/^Installed-Size:.*/Installed-Size: $$size_kb/" $(CONTROL_FILE); \
+debpkg: wp5d wp5
+	@set -eu; \
+	STAGE_DIR="$$(mktemp -d /tmp/wp5-debpkg.XXXXXX)"; \
+	trap 'rm -rf "$$STAGE_DIR"' EXIT; \
+	mkdir -p "$$STAGE_DIR/DEBIAN" "$$STAGE_DIR/usr/bin" "$$STAGE_DIR/lib/systemd/system"; \
+	cp debpkg/DEBIAN/control debpkg/DEBIAN/install debpkg/DEBIAN/postinst "$$STAGE_DIR/DEBIAN/"; \
+	cp wp5d wp5 "$$STAGE_DIR/usr/bin/"; \
+	cp wp5d.service wp5d_poweroff.service wp5d_reboot.service "$$STAGE_DIR/lib/systemd/system/"; \
+	chmod 0755 "$$STAGE_DIR" "$$STAGE_DIR/DEBIAN" "$$STAGE_DIR/DEBIAN/postinst" \
+		"$$STAGE_DIR/usr" "$$STAGE_DIR/usr/bin" "$$STAGE_DIR/usr/bin/wp5d" "$$STAGE_DIR/usr/bin/wp5" \
+		"$$STAGE_DIR/lib" "$$STAGE_DIR/lib/systemd" "$$STAGE_DIR/lib/systemd/system"; \
+	chmod 0644 "$$STAGE_DIR/DEBIAN/control" "$$STAGE_DIR/DEBIAN/install" \
+		"$$STAGE_DIR/lib/systemd/system/"*.service; \
+	sed -i 's/^Version:.*/Version: $(SOFTWARE_VERSION)/' "$$STAGE_DIR/DEBIAN/control"; \
+	sed -i 's/^Architecture:.*/Architecture: $(DEB_ARCH)/' "$$STAGE_DIR/DEBIAN/control"; \
+	size_kb=$$(du -sk "$$STAGE_DIR/usr" "$$STAGE_DIR/lib" | awk '{sum += $$1} END {print sum + 0}'); \
+	if grep -q '^Installed-Size:' "$$STAGE_DIR/DEBIAN/control"; then \
+		sed -i "s/^Installed-Size:.*/Installed-Size: $$size_kb/" "$$STAGE_DIR/DEBIAN/control"; \
 	else \
-		printf 'Installed-Size: %s\n' "$$size_kb" >> $(CONTROL_FILE); \
-	fi
-	$(DPKG) --build debpkg "$(DEB_FILE)"
+		printf 'Installed-Size: %s\n' "$$size_kb" >> "$$STAGE_DIR/DEBIAN/control"; \
+	fi; \
+	$(DPKG) --build "$$STAGE_DIR" "$(DEB_FILE)"
 
-wp5: wp5lib
-	$(CC) -o wp5 wp5.c wp5lib.o wp5dst.o
+wp5: wp5.c wp5lib.o wp5dst.o
+	$(CC) $(CFLAGS) -o wp5 wp5.c wp5lib.o wp5dst.o
 
-wp5d: wp5lib
-	$(CC) -o wp5d wp5d.c wp5lib.o wp5dst.o
+wp5d: wp5d.c wp5lib.o wp5dst.o
+	$(CC) $(CFLAGS) -o wp5d wp5d.c wp5lib.o wp5dst.o
 
-wp5lib: wp5lib.c wp5lib.h wp5dst.o
-	$(CC) -c wp5lib.c
+wp5lib.o: wp5lib.c wp5lib.h wp5dst.h
+	$(CC) $(CFLAGS) -c wp5lib.c -o wp5lib.o
 
 wp5dst.o: wp5dst.c wp5dst.h
-	$(CC) -c wp5dst.c
+	$(CC) $(CFLAGS) -c wp5dst.c -o wp5dst.o
 
 clean:
 	rm -f *.deb
