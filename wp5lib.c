@@ -590,6 +590,14 @@ int i2c_read_stream_util(
         need_to_close = true;
     }
 
+    int lock_fd = lock_file();
+    if (lock_fd < 0) {
+        if (need_to_close) {
+            close_i2c_device(i2c_dev);
+        }
+        return -1;
+    }
+
     int len = -1;
     for (int i = 0; i < size; i++) {
         int value = i2c_get_once(i2c_dev, index);
@@ -605,6 +613,7 @@ int i2c_read_stream_util(
     len = size;
 
 done:
+    unlock_file(lock_fd);
     if (need_to_close) {
         close_i2c_device(i2c_dev);
     }
@@ -890,6 +899,13 @@ int i2c_write_stream_util(int i2c_dev, uint8_t index, uint8_t * buf, int size, u
         }
         need_to_close = true;
     }
+    int lock_fd = lock_file();
+    if (lock_fd < 0) {
+        if (need_to_close) {
+            close_i2c_device(i2c_dev);
+        }
+        return -1;
+    }
     int i, len;
     for (i = 0; i < size; i ++) {
         if (!i2c_set_impl(i2c_dev, index, buf[i], false)) {
@@ -901,6 +917,7 @@ int i2c_write_stream_util(int i2c_dev, uint8_t index, uint8_t * buf, int size, u
         }
     }
     len = i + 1;
+    unlock_file(lock_fd);
     if (need_to_close) {
         close_i2c_device(i2c_dev);
     }
@@ -985,26 +1002,31 @@ float get_temperature(void) {
         return -1000.0f;
     }
 
+    int lock_fd = lock_file();
+    if (lock_fd < 0) {
+        close_i2c_device(dev);
+        return -1000.0f;
+    }
+
     int msb = i2c_get_impl(
         dev,
         I2C_VREG_TMP112_TEMP_MSB,
         false
     );
 
-    if (msb < 0) {
-        close_i2c_device(dev);
-        return -1000.0f;
+    int lsb = -1;
+    if (msb >= 0) {
+        lsb = i2c_get_impl(
+            dev,
+            I2C_VREG_TMP112_TEMP_LSB,
+            false
+        );
     }
 
-    int lsb = i2c_get_impl(
-        dev,
-        I2C_VREG_TMP112_TEMP_LSB,
-        false
-    );
-
+    unlock_file(lock_fd);
     close_i2c_device(dev);
 
-    if (lsb < 0) {
+    if (msb < 0 || lsb < 0) {
         return -1000.0f;
     }
 
@@ -1036,17 +1058,22 @@ float get_thousandth(uint8_t msb_index, uint8_t lsb_index) {
         return -1.0f;
     }
 
-    int msb = i2c_get_impl(dev, msb_index, false);
-    if (msb < 0) {
+    int lock_fd = lock_file();
+    if (lock_fd < 0) {
         close_i2c_device(dev);
         return -1.0f;
     }
 
-    int lsb = i2c_get_impl(dev, lsb_index, false);
+    int msb = i2c_get_impl(dev, msb_index, false);
+    int lsb = -1;
+    if (msb >= 0) {
+        lsb = i2c_get_impl(dev, lsb_index, false);
+    }
 
+    unlock_file(lock_fd);
     close_i2c_device(dev);
 
-    if (lsb < 0) {
+    if (msb < 0 || lsb < 0) {
         return -1.0f;
     }
 
@@ -1755,6 +1782,11 @@ bool set_startup_time(uint8_t date, uint8_t hour, uint8_t minute, uint8_t second
     if (i2c_dev < 0) {
         return false;
     }
+    int lock_fd = lock_file();
+    if (lock_fd < 0) {
+        close_i2c_device(i2c_dev);
+        return false;
+    }
     
     uint8_t bcd_second = dec_to_bcd(second);
     uint8_t bcd_minute = dec_to_bcd(minute);
@@ -1767,6 +1799,7 @@ bool set_startup_time(uint8_t date, uint8_t hour, uint8_t minute, uint8_t second
     success &= i2c_set(i2c_dev, I2C_CONF_ALARM1_HOUR, bcd_hour);
     success &= i2c_set(i2c_dev, I2C_CONF_ALARM1_DAY, bcd_date);
     
+    unlock_file(lock_fd);
     close_i2c_device(i2c_dev);
     return success;
 }
@@ -1782,11 +1815,17 @@ bool clear_startup_time() {
     if (i2c_dev < 0) {
         return false;
     }
+    int lock_fd = lock_file();
+    if (lock_fd < 0) {
+        close_i2c_device(i2c_dev);
+        return false;
+    }
 	bool success = true;
 	success &= i2c_set(i2c_dev, I2C_CONF_ALARM1_SECOND, 0);
 	success &= i2c_set(i2c_dev, I2C_CONF_ALARM1_MINUTE, 0);
 	success &= i2c_set(i2c_dev, I2C_CONF_ALARM1_HOUR, 0);
 	success &= i2c_set(i2c_dev, I2C_CONF_ALARM1_DAY, 0);
+    unlock_file(lock_fd);
 	close_i2c_device(i2c_dev);
     return success;	
 }
@@ -1810,6 +1849,11 @@ bool set_shutdown_time(uint8_t date, uint8_t hour, uint8_t minute, uint8_t secon
     if (i2c_dev < 0) {
         return false;
     }
+    int lock_fd = lock_file();
+    if (lock_fd < 0) {
+        close_i2c_device(i2c_dev);
+        return false;
+    }
     
     uint8_t bcd_second = dec_to_bcd(second);
     uint8_t bcd_minute = dec_to_bcd(minute);
@@ -1822,6 +1866,7 @@ bool set_shutdown_time(uint8_t date, uint8_t hour, uint8_t minute, uint8_t secon
     success &= i2c_set(i2c_dev, I2C_CONF_ALARM2_HOUR, bcd_hour);
     success &= i2c_set(i2c_dev, I2C_CONF_ALARM2_DAY, bcd_date);
     
+    unlock_file(lock_fd);
     close_i2c_device(i2c_dev);
     return success;
 }
@@ -1837,11 +1882,17 @@ bool clear_shutdown_time() {
     if (i2c_dev < 0) {
         return false;
     }
+    int lock_fd = lock_file();
+    if (lock_fd < 0) {
+        close_i2c_device(i2c_dev);
+        return false;
+    }
 	bool success = true;
 	success &= i2c_set(i2c_dev, I2C_CONF_ALARM2_SECOND, 0);
 	success &= i2c_set(i2c_dev, I2C_CONF_ALARM2_MINUTE, 0);
 	success &= i2c_set(i2c_dev, I2C_CONF_ALARM2_HOUR, 0);
 	success &= i2c_set(i2c_dev, I2C_CONF_ALARM2_DAY, 0);
+    unlock_file(lock_fd);
 	close_i2c_device(i2c_dev);
     return success;	
 }
@@ -1944,6 +1995,13 @@ bool run_admin_command_wait(uint16_t psw_cmd, uint8_t *status) {
         return false;
     }
 
+    int lock_fd = lock_file();
+    if (lock_fd < 0) {
+        close_i2c_device(i2c_dev);
+        return false;
+    }
+
+    bool ok = false;
     int waited_ms = 0;
 
     // Wait for any previous command to finish before issuing a new one.
@@ -1960,8 +2018,7 @@ bool run_admin_command_wait(uint16_t psw_cmd, uint8_t *status) {
         if (status) {
             *status = ADMIN_STATUS_BUSY;
         }
-        close_i2c_device(i2c_dev);
-        return false;
+        goto done;
     }
 
     // Mark this command as pending from the client's point of view.
@@ -1969,8 +2026,7 @@ bool run_admin_command_wait(uint16_t psw_cmd, uint8_t *status) {
         if (status) {
             *status = ADMIN_STATUS_UNKNOWN;
         }
-        close_i2c_device(i2c_dev);
-        return false;
+        goto done;
     }
 
     uint8_t psw = (uint8_t)(psw_cmd >> 8);
@@ -1981,8 +2037,7 @@ bool run_admin_command_wait(uint16_t psw_cmd, uint8_t *status) {
     result &= i2c_set_impl(i2c_dev, I2C_ADMIN_COMMAND, cmd, false);
 
     if (!result) {
-        close_i2c_device(i2c_dev);
-        return false;
+        goto done;
     }
 
     waited_ms = 0;
@@ -1995,8 +2050,8 @@ bool run_admin_command_wait(uint16_t psw_cmd, uint8_t *status) {
             if (status) {
                 *status = (uint8_t)current;
             }
-            close_i2c_device(i2c_dev);
-            return true;
+            ok = true;
+            goto done;
         }
 
         wp5_sleep_us(10000);
@@ -2006,8 +2061,11 @@ bool run_admin_command_wait(uint16_t psw_cmd, uint8_t *status) {
     if (status) {
         *status = ADMIN_STATUS_BUSY;
     }
+
+done:
+    unlock_file(lock_fd);
     close_i2c_device(i2c_dev);
-    return false;
+    return ok;
 }
 
 

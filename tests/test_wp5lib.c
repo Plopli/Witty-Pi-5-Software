@@ -706,6 +706,116 @@ static void test_admin_and_streams(const char *lock_path) {
     mock_wp5_uninstall();
 }
 
+/* --------------------------------------------------------------------------
+ * Group 7: Lock cohesion across multi-register, admin, and stream sequences
+ * -------------------------------------------------------------------------- */
+
+typedef struct {
+    int probe_fd;
+    unsigned int io_calls;
+    unsigned int sleep_calls;
+    bool all_locked;
+} LockProbeState;
+
+static bool is_probe_locked(int probe_fd) {
+    int rc = flock(probe_fd, LOCK_EX | LOCK_NB);
+    if (rc == 0) {
+        flock(probe_fd, LOCK_UN);
+        return false;
+    }
+    return errno == EWOULDBLOCK;
+}
+
+static void on_io_check_lock(void *ctx, bool is_write, uint8_t reg) {
+    (void)is_write;
+    (void)reg;
+    LockProbeState *st = (LockProbeState *)ctx;
+    st->io_calls++;
+    if (!is_probe_locked(st->probe_fd)) {
+        st->all_locked = false;
+    }
+}
+
+static void on_sleep_check_lock(void *ctx, unsigned int usec) {
+    (void)usec;
+    LockProbeState *st = (LockProbeState *)ctx;
+    st->sleep_calls++;
+    if (!is_probe_locked(st->probe_fd)) {
+        st->all_locked = false;
+    }
+}
+
+static void test_lock_cohesion(const char *lock_path) {
+    MockWp5 m;
+    setup_mock(&m, lock_path);
+
+    int probe_fd = open(lock_path, O_RDWR);
+    assert(probe_fd >= 0);
+
+    LockProbeState st = {.probe_fd = probe_fd, .io_calls = 0, .sleep_calls = 0, .all_locked = true};
+    m.hook_ctx = &st;
+    m.on_io_hook = on_io_check_lock;
+    m.on_sleep_hook = on_sleep_check_lock;
+
+    /* get_temperature(): lock held continuously across MSB + retry sleep + LSB */
+    mock_wp5_set_temperature_c(&m, 23.5f);
+    m.read_nack_count = 1;
+    st.io_calls = 0; st.sleep_calls = 0; st.all_locked = true;
+    assert(approx_eq(get_temperature(), 23.5f, 0.0001f));
+    assert(st.io_calls >= 3 && st.sleep_calls >= 1 && st.all_locked);
+    assert(!is_probe_locked(probe_fd));
+
+    /* get_vusb() (get_thousandth): lock held across MSB + retry sleep + LSB */
+    mock_wp5_set_adc(&m, I2C_VUSB_MV_MSB, 5012);
+    m.read_nack_count = 1;
+    st.io_calls = 0; st.sleep_calls = 0; st.all_locked = true;
+    assert(approx_eq(get_vusb(), 5.012f, 0.0001f));
+    assert(st.io_calls >= 3 && st.sleep_calls >= 1 && st.all_locked);
+    assert(!is_probe_locked(probe_fd));
+
+    /* set_startup_time(): lock held across all 4 writes including NACK retry */
+    m.write_nack_count = 1;
+    st.io_calls = 0; st.sleep_calls = 0; st.all_locked = true;
+    assert(set_startup_time(15, 8, 30, 0));
+    assert(st.io_calls >= 5 && st.sleep_calls >= 1 && st.all_locked);
+    assert(!is_probe_locked(probe_fd));
+
+    /* run_admin_command_wait(): lock held across busy polls, pending, pwd, cmd, poll */
+    m.admin_busy_polls_remaining = 2;
+    uint8_t status = ADMIN_STATUS_UNKNOWN;
+    st.io_calls = 0; st.sleep_calls = 0; st.all_locked = true;
+    assert(run_admin_command_wait(I2C_ADMIN_PWD_CMD_SYNC_CONF, &status));
+    assert(status == ADMIN_STATUS_OK);
+    assert(st.sleep_calls >= 2 && st.all_locked);
+    assert(!is_probe_locked(probe_fd));
+
+    /* i2c_write_stream_util(): lock held across all bytes + retry sleep */
+    uint8_t pkt[] = "<test|12>";
+    m.write_nack_count = 1;
+    st.io_calls = 0; st.sleep_calls = 0; st.all_locked = true;
+    assert(i2c_write_stream_util(-1, I2C_ADMIN_UPLOAD, pkt, (int)sizeof(pkt) - 1, '>') == (int)sizeof(pkt) - 1);
+    assert(st.io_calls >= (unsigned int)sizeof(pkt) && st.sleep_calls >= 1 && st.all_locked);
+    assert(!is_probe_locked(probe_fd));
+
+    /* i2c_read_stream_util(): lock held across all bytes (and released on error) */
+    memcpy(m.download_buf, "<ok|00>", 7);
+    m.download_len = 7;
+    m.download_pos = 0;
+    uint8_t rbuf[16];
+    st.io_calls = 0; st.sleep_calls = 0; st.all_locked = true;
+    assert(i2c_read_stream_util(-1, I2C_ADMIN_DOWNLOAD, rbuf, sizeof(rbuf), '>') == 7);
+    assert(st.io_calls == 7 && st.all_locked);
+    assert(!is_probe_locked(probe_fd));
+
+    m.download_pos = 0;
+    m.read_nack_count = 1;
+    assert(i2c_read_stream_util(-1, I2C_ADMIN_DOWNLOAD, rbuf, sizeof(rbuf), '>') == -1);
+    assert(!is_probe_locked(probe_fd));
+
+    close(probe_fd);
+    mock_wp5_uninstall();
+}
+
 int main(void) {
     char lock_path[64];
     make_temp_lock_path(lock_path, sizeof(lock_path));
@@ -716,6 +826,7 @@ int main(void) {
     test_telemetry(lock_path);
     test_rtc_and_dst_sync(lock_path);
     test_admin_and_streams(lock_path);
+    test_lock_cohesion(lock_path);
 
     unlink(lock_path);
     puts("All wp5lib unit and characterization tests passed");

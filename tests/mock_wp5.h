@@ -75,6 +75,11 @@ typedef struct {
     /* Fault injection: advance RTC by 1 second once when RTC MIN (0x51) is read */
     bool rollover_rtc_on_min_read;
 
+    /* Optional observer callbacks (e.g., for probing flock() cohesion) */
+    void *hook_ctx;
+    void (*on_sleep_hook)(void *ctx, unsigned int usec);
+    void (*on_io_hook)(void *ctx, bool is_write, uint8_t reg);
+
     /* Admin command & stream emulation */
     uint8_t upload_buf[MOCK_WP5_BUF_SIZE];
     size_t upload_len;

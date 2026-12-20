@@ -236,6 +236,9 @@ static bool mock_read_reg(void *ctx, int i2c_dev, uint8_t reg, uint8_t *value, i
     if (reg < MOCK_WP5_REG_COUNT) {
         m->reg_reads[reg]++;
     }
+    if (m->on_io_hook != NULL) {
+        m->on_io_hook(m->hook_ctx, false, reg);
+    }
 
     if (m->now_monotonic_us < m->nack_until_us) {
         if (err_out) *err_out = m->nack_window_errno ? m->nack_window_errno : ENXIO;
@@ -351,6 +354,9 @@ static bool mock_write_reg(void *ctx, int i2c_dev, uint8_t reg, uint8_t value, i
     if (reg < MOCK_WP5_REG_COUNT) {
         m->reg_writes[reg]++;
     }
+    if (m->on_io_hook != NULL) {
+        m->on_io_hook(m->hook_ctx, true, reg);
+    }
 
     if (m->now_monotonic_us < m->nack_until_us) {
         if (err_out) *err_out = m->nack_window_errno ? m->nack_window_errno : ENXIO;
@@ -426,6 +432,9 @@ static uint64_t mock_monotonic_ms(void *ctx) {
 
 static void mock_sleep_us(void *ctx, unsigned int usec) {
     MockWp5 *m = (MockWp5 *)ctx;
+    if (m->on_sleep_hook != NULL) {
+        m->on_sleep_hook(m->hook_ctx, usec);
+    }
     m->now_monotonic_us += (uint64_t)usec;
 }
 
