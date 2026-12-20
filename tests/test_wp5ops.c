@@ -198,6 +198,63 @@ static void test_file_and_admin_ops(const char *lock_path) {
     mock_wp5_uninstall();
 }
 
+static void test_log_ext_ops(const char *lock_path) {
+    MockWp5 m;
+    mock_wp5_init(&m);
+    m.lock_file_path = lock_path;
+    m.download_chunk_size = 4000;
+    mock_wp5_install(&m);
+    set_log_mode(LOG_NONE);
+
+    /* Multi-chunk RAM log (> 4000 B) */
+    m.ram_log_len = 4500;
+    for (size_t i = 0; i < m.ram_log_len; ++i) {
+        m.ram_log[i] = (uint8_t)('A' + (i % 26));
+    }
+    uint8_t *dl = NULL;
+    size_t dl_len = 0;
+    uint8_t status = ADMIN_STATUS_UNKNOWN;
+    m.regs[I2C_ADMIN_DIR] = DIRECTORY_SCHEDULE;
+    assert(wp5_download_ram_log(-1, &dl, &dl_len, &status) == 0);
+    assert(status == ADMIN_STATUS_OK);
+    assert(m.regs[I2C_ADMIN_DIR] == DIRECTORY_SCHEDULE); /* dir unchanged */
+    assert(dl_len == m.ram_log_len && memcmp(dl, m.ram_log, dl_len) == 0);
+    free(dl);
+
+    /* Flash log tail (default 8 KiB and explicit 1 KiB) */
+    uint8_t *big_log = (uint8_t *)malloc(12000);
+    assert(big_log != NULL);
+    for (size_t i = 0; i < 12000; ++i) {
+        big_log[i] = (uint8_t)('a' + (i % 26));
+    }
+    assert(mock_wp5_add_ext_file_in_dir(&m, DIRECTORY_LOG, "WittyPi5.log", big_log, 12000, false));
+    assert(mock_wp5_add_file_in_dir(&m, DIRECTORY_LOG, "WittyPi5.log.1", (const uint8_t *)"old", 3, false));
+
+    assert(wp5_download_log_tail(-1, 0, &dl, &dl_len, &status) == 0);
+    assert(dl_len == 8192 && memcmp(dl, big_log + (12000 - 8192), 8192) == 0);
+    free(dl);
+
+    assert(wp5_download_log_tail(-1, 1, &dl, &dl_len, &status) == 0);
+    assert(dl_len == 1024 && memcmp(dl, big_log + (12000 - 1024), 1024) == 0);
+    free(dl);
+
+    /* Truncate clears WittyPi5.log and removes .1 */
+    assert(wp5_truncate_log(-1, &status) == 0);
+    assert(status == ADMIN_STATUS_OK);
+    const MockWp5File *lf = mock_wp5_find_file_in_dir(&m, DIRECTORY_LOG, "WittyPi5.log");
+    assert(lf != NULL && lf->size == 0);
+    assert(mock_wp5_find_file_in_dir(&m, DIRECTORY_LOG, "WittyPi5.log.1") == NULL);
+
+    /* Stock v1.8 returns -ENOTSUP for all 3 */
+    mock_wp5_set_stock_v18(&m);
+    assert(wp5_download_ram_log(-1, &dl, &dl_len, &status) == -ENOTSUP);
+    assert(wp5_download_log_tail(-1, 8, &dl, &dl_len, &status) == -ENOTSUP);
+    assert(wp5_truncate_log(-1, &status) == -ENOTSUP);
+
+    free(big_log);
+    mock_wp5_uninstall();
+}
+
 int main(void) {
     char lock_path[64];
     make_lock_path(lock_path, sizeof(lock_path));
@@ -205,6 +262,7 @@ int main(void) {
     test_status_snapshot(lock_path);
     test_config_ops(lock_path);
     test_file_and_admin_ops(lock_path);
+    test_log_ext_ops(lock_path);
 
     unlink(lock_path);
     puts("All wp5ops unit tests passed");

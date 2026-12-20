@@ -738,57 +738,15 @@ static bool read_stream_exact(int fd, uint8_t *buf, size_t len) {
     return true;
 }
 
-int wp5_download_remote_buffer(int dev, uint8_t dir, const char *filename,
-                               uint8_t **data_out, size_t *len_out,
-                               size_t max_bytes, uint8_t *admin_status_out) {
-    if (admin_status_out) *admin_status_out = ADMIN_STATUS_UNKNOWN;
-    if (!data_out || !len_out || !has_valid_filename_chars(filename)) {
-        return -EINVAL;
-    }
-    if (dir < DIRECTORY_ROOT || dir > DIRECTORY_SCHEDULE) {
-        return -EINVAL;
-    }
-    *data_out = NULL;
-    *len_out = 0;
-    if (max_bytes == 0) {
-        max_bytes = WP5_OPS_MAX_DOWNLOAD_BYTES;
-    }
-
-    uint8_t packet[WP5_OPS_MAX_FILENAME + 8];
-    size_t plen = 0;
-    if (!pack_filename_pkt(filename, packet, sizeof(packet), &plen)) {
-        return -EINVAL;
-    }
-
-    bool need_close = false;
-    int fd = open_if_needed(dev, &need_close);
-    if (fd < 0) {
-        return -EIO;
-    }
-
-    int lock_fd = lock_file();
-    if (lock_fd < 0) {
-        if (need_close) close_i2c_device(fd);
-        return -EIO;
-    }
-
+static int download_chunked_stream(int fd, uint8_t **data_out, size_t *len_out,
+                                   size_t max_bytes, uint8_t *status_inout) {
     int rc = 0;
-    uint8_t status = ADMIN_STATUS_UNKNOWN;
+    uint8_t status = status_inout ? *status_inout : ADMIN_STATUS_UNKNOWN;
     uint8_t *out_buf = NULL;
     size_t out_len = 0;
 
-    if (!i2c_set(fd, I2C_ADMIN_DIR, dir) ||
-        i2c_write_stream_util(fd, I2C_ADMIN_UPLOAD, packet, (int)plen, PACKET_END) != (int)plen) {
-        rc = -EIO;
-        goto done;
-    }
-    if (!run_admin_command_wait(I2C_ADMIN_PWD_CMD_FILE_DOWNLOAD, &status)) {
-        rc = (status == ADMIN_STATUS_BUSY) ? -ETIMEDOUT : -EIO;
-        goto done;
-    }
-    if (status != ADMIN_STATUS_OK) {
-        rc = map_admin_status_errno(status);
-        goto done;
+    if (max_bytes == 0) {
+        max_bytes = WP5_OPS_MAX_DOWNLOAD_BYTES;
     }
 
     while (true) {
@@ -861,15 +819,11 @@ int wp5_download_remote_buffer(int dev, uint8_t dir, const char *filename,
         }
     }
 
-done:
     if (rc != 0 && status == ADMIN_STATUS_OK) {
         status = ADMIN_STATUS_UNKNOWN;
     }
-    if (admin_status_out) *admin_status_out = status;
-    unlock_file(lock_fd);
-    if (need_close) {
-        close_i2c_device(fd);
-    }
+    if (status_inout) *status_inout = status;
+
     if (rc != 0) {
         free(out_buf);
         return rc;
@@ -881,6 +835,217 @@ done:
     *data_out = out_buf;
     *len_out = out_len;
     return 0;
+}
+
+int wp5_download_remote_buffer(int dev, uint8_t dir, const char *filename,
+                               uint8_t **data_out, size_t *len_out,
+                               size_t max_bytes, uint8_t *admin_status_out) {
+    if (admin_status_out) *admin_status_out = ADMIN_STATUS_UNKNOWN;
+    if (!data_out || !len_out || !has_valid_filename_chars(filename)) {
+        return -EINVAL;
+    }
+    if (dir < DIRECTORY_ROOT || dir > DIRECTORY_SCHEDULE) {
+        return -EINVAL;
+    }
+    *data_out = NULL;
+    *len_out = 0;
+
+    uint8_t packet[WP5_OPS_MAX_FILENAME + 8];
+    size_t plen = 0;
+    if (!pack_filename_pkt(filename, packet, sizeof(packet), &plen)) {
+        return -EINVAL;
+    }
+
+    bool need_close = false;
+    int fd = open_if_needed(dev, &need_close);
+    if (fd < 0) {
+        return -EIO;
+    }
+
+    int lock_fd = lock_file();
+    if (lock_fd < 0) {
+        if (need_close) close_i2c_device(fd);
+        return -EIO;
+    }
+
+    int rc = 0;
+    uint8_t status = ADMIN_STATUS_UNKNOWN;
+
+    if (!i2c_set(fd, I2C_ADMIN_DIR, dir) ||
+        i2c_write_stream_util(fd, I2C_ADMIN_UPLOAD, packet, (int)plen, PACKET_END) != (int)plen) {
+        rc = -EIO;
+        goto done;
+    }
+    if (!run_admin_command_wait(I2C_ADMIN_PWD_CMD_FILE_DOWNLOAD, &status)) {
+        rc = (status == ADMIN_STATUS_BUSY) ? -ETIMEDOUT : -EIO;
+        goto done;
+    }
+    if (status != ADMIN_STATUS_OK) {
+        rc = map_admin_status_errno(status);
+        goto done;
+    }
+
+    rc = download_chunked_stream(fd, data_out, len_out, max_bytes, &status);
+
+done:
+    if (rc != 0 && status == ADMIN_STATUS_OK) {
+        status = ADMIN_STATUS_UNKNOWN;
+    }
+    if (admin_status_out) *admin_status_out = status;
+    unlock_file(lock_fd);
+    if (need_close) {
+        close_i2c_device(fd);
+    }
+    return rc;
+}
+
+int wp5_download_ram_log(int dev, uint8_t **data_out, size_t *len_out,
+                         uint8_t *admin_status_out) {
+    if (admin_status_out) *admin_status_out = ADMIN_STATUS_UNKNOWN;
+    if (!data_out || !len_out) {
+        return -EINVAL;
+    }
+    *data_out = NULL;
+    *len_out = 0;
+
+    bool need_close = false;
+    int fd = open_if_needed(dev, &need_close);
+    if (fd < 0) {
+        return -EIO;
+    }
+
+    int lock_fd = lock_file();
+    if (lock_fd < 0) {
+        if (need_close) close_i2c_device(fd);
+        return -EIO;
+    }
+
+    int rc = 0;
+    uint8_t status = ADMIN_STATUS_UNKNOWN;
+    uint8_t caps = 0;
+    rc = wp5_probe_ext_caps(fd, &caps, NULL);
+    if (rc != 0) {
+        goto done;
+    }
+    if ((caps & WP5_CAP_LOG_EXT) == 0) {
+        rc = -ENOTSUP;
+        goto done;
+    }
+    if (!run_admin_command_wait(I2C_ADMIN_PWD_CMD_LOG_RAM_SNAPSHOT, &status)) {
+        rc = (status == ADMIN_STATUS_BUSY) ? -ETIMEDOUT : -EIO;
+        goto done;
+    }
+    if (status != ADMIN_STATUS_OK) {
+        rc = map_admin_status_errno(status);
+        goto done;
+    }
+
+    rc = download_chunked_stream(fd, data_out, len_out, WP5_OPS_MAX_DOWNLOAD_BYTES, &status);
+
+done:
+    if (rc != 0 && status == ADMIN_STATUS_OK) {
+        status = ADMIN_STATUS_UNKNOWN;
+    }
+    if (admin_status_out) *admin_status_out = status;
+    unlock_file(lock_fd);
+    if (need_close) close_i2c_device(fd);
+    return rc;
+}
+
+int wp5_download_log_tail(int dev, uint8_t tail_kb, uint8_t **data_out,
+                          size_t *len_out, uint8_t *admin_status_out) {
+    if (admin_status_out) *admin_status_out = ADMIN_STATUS_UNKNOWN;
+    if (!data_out || !len_out) {
+        return -EINVAL;
+    }
+    *data_out = NULL;
+    *len_out = 0;
+
+    bool need_close = false;
+    int fd = open_if_needed(dev, &need_close);
+    if (fd < 0) {
+        return -EIO;
+    }
+
+    int lock_fd = lock_file();
+    if (lock_fd < 0) {
+        if (need_close) close_i2c_device(fd);
+        return -EIO;
+    }
+
+    int rc = 0;
+    uint8_t status = ADMIN_STATUS_UNKNOWN;
+    uint8_t caps = 0;
+    rc = wp5_probe_ext_caps(fd, &caps, NULL);
+    if (rc != 0) {
+        goto done;
+    }
+    if ((caps & WP5_CAP_LOG_EXT) == 0) {
+        rc = -ENOTSUP;
+        goto done;
+    }
+    if (!i2c_set(fd, I2C_EXT_PARAM, tail_kb)) {
+        rc = -EIO;
+        goto done;
+    }
+    if (!run_admin_command_wait(I2C_ADMIN_PWD_CMD_LOG_TAIL, &status)) {
+        rc = (status == ADMIN_STATUS_BUSY) ? -ETIMEDOUT : -EIO;
+        goto done;
+    }
+    if (status != ADMIN_STATUS_OK) {
+        rc = map_admin_status_errno(status);
+        goto done;
+    }
+
+    rc = download_chunked_stream(fd, data_out, len_out, WP5_OPS_MAX_DOWNLOAD_BYTES, &status);
+
+done:
+    if (rc != 0 && status == ADMIN_STATUS_OK) {
+        status = ADMIN_STATUS_UNKNOWN;
+    }
+    if (admin_status_out) *admin_status_out = status;
+    unlock_file(lock_fd);
+    if (need_close) close_i2c_device(fd);
+    return rc;
+}
+
+int wp5_truncate_log(int dev, uint8_t *admin_status_out) {
+    if (admin_status_out) *admin_status_out = ADMIN_STATUS_UNKNOWN;
+
+    bool need_close = false;
+    int fd = open_if_needed(dev, &need_close);
+    if (fd < 0) {
+        return -EIO;
+    }
+
+    int lock_fd = lock_file();
+    if (lock_fd < 0) {
+        if (need_close) close_i2c_device(fd);
+        return -EIO;
+    }
+
+    int rc = 0;
+    uint8_t status = ADMIN_STATUS_UNKNOWN;
+    uint8_t caps = 0;
+    rc = wp5_probe_ext_caps(fd, &caps, NULL);
+    if (rc != 0) {
+        goto done;
+    }
+    if ((caps & WP5_CAP_LOG_EXT) == 0) {
+        rc = -ENOTSUP;
+        goto done;
+    }
+    if (!run_admin_command_wait(I2C_ADMIN_PWD_CMD_LOG_TRUNCATE, &status)) {
+        rc = (status == ADMIN_STATUS_BUSY) ? -ETIMEDOUT : -EIO;
+    } else {
+        rc = map_admin_status_errno(status);
+    }
+
+done:
+    if (admin_status_out) *admin_status_out = status;
+    unlock_file(lock_fd);
+    if (need_close) close_i2c_device(fd);
+    return rc;
 }
 
 int wp5_delete_schedule(int dev, const char *filename, uint8_t *admin_status_out) {

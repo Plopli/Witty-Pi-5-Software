@@ -201,6 +201,44 @@ static bool parse_dst_spec_obj(const char *obj, size_t len, bool fixed, Wp5DstTi
     return true;
 }
 
+bool wp5rpc_parse_ping_json(const char *json, Wp5PingResult *out) {
+    if (!json || !out) return false;
+    size_t len = strlen(json);
+    if (!wp5_json_validate(json, len) || !wp5_json_is_object(json, len)) return false;
+    memset(out, 0, sizeof(*out));
+    const char *v = NULL; size_t vl = 0;
+    char *s = NULL;
+    if (wp5_json_obj_get(json, len, "version", &v, &vl) && wp5_json_parse_string(v, vl, &s)) {
+        snprintf(out->version, sizeof(out->version), "%s", s);
+        free(s); s = NULL;
+    }
+    int64_t n = 0;
+    if (wp5_json_obj_get(json, len, "pid", &v, &vl) && wp5_json_parse_int64(v, vl, &n)) out->pid = n;
+    if (wp5_json_obj_get(json, len, "connected", &v, &vl)) (void)wp5_json_parse_bool(v, vl, &out->connected);
+    if (wp5_json_obj_get(json, len, "model", &v, &vl) && wp5_json_parse_string(v, vl, &s)) {
+        snprintf(out->model, sizeof(out->model), "%s", s);
+        free(s); s = NULL;
+    }
+    if (wp5_json_obj_get(json, len, "fw_version", &v, &vl) && !wp5_json_is_null(v, vl) &&
+        wp5_json_parse_string(v, vl, &s)) {
+        out->has_fw_version = true;
+        snprintf(out->fw_version, sizeof(out->fw_version), "%s", s);
+        free(s); s = NULL;
+    }
+    if (wp5_json_obj_get(json, len, "ntp_synced", &v, &vl)) (void)wp5_json_parse_bool(v, vl, &out->ntp_synced);
+    if (wp5_json_obj_get(json, len, "last_rtc_sync_epoch", &v, &vl) && !wp5_json_is_null(v, vl) &&
+        wp5_json_parse_int64(v, vl, &n)) {
+        out->has_last_rtc_sync = true;
+        out->last_rtc_sync_epoch = n;
+    }
+    /* Additive field: default to 0 if an older daemon omits ext_caps */
+    if (wp5_json_obj_get(json, len, "ext_caps", &v, &vl) && wp5_json_parse_int64(v, vl, &n) &&
+        n >= 0 && n <= 255) {
+        out->ext_caps = (uint8_t)n;
+    }
+    return true;
+}
+
 int wp5rpc_ping(const char *socket_path, char **result_json_out, Wp5RpcError *err_out) {
     return wp5rpc_call(socket_path, "daemon.ping", "{}", WP5RPC_DEFAULT_TIMEOUT_MS, result_json_out, err_out);
 }
@@ -477,6 +515,50 @@ int wp5rpc_download_log(const char *socket_path, const char *filename,
                         uint8_t **data_out, size_t *len_out, Wp5RpcError *err_out) {
     return download_common(socket_path, "log.download", filename, WP5RPC_LOG_DOWNLOAD_TIMEOUT_MS,
                            data_out, len_out, err_out);
+}
+
+static int decode_b64_content_response(char *res, uint8_t **data_out, size_t *len_out, Wp5RpcError *err_out) {
+    const char *bv = NULL; size_t bvl = 0;
+    char *b64 = NULL;
+    if (!wp5_json_obj_get(res, strlen(res), "content_base64", &bv, &bvl) ||
+        !wp5_json_parse_string(bv, bvl, &b64)) {
+        free(res);
+        set_err(err_out, "EIO", "Missing content_base64 in response", EIO, false);
+        return -EIO;
+    }
+    free(res);
+    int rc = wp5_base64_decode(b64, strlen(b64), data_out, len_out);
+    free(b64);
+    return rc;
+}
+
+int wp5rpc_log_live(const char *socket_path, uint8_t **data_out,
+                    size_t *len_out, Wp5RpcError *err_out) {
+    if (!data_out || !len_out) return -EINVAL;
+    *data_out = NULL;
+    *len_out = 0;
+    char *res = NULL;
+    int rc = wp5rpc_call(socket_path, "log.live", "{}", 20000, &res, err_out);
+    if (rc != 0) return rc;
+    return decode_b64_content_response(res, data_out, len_out, err_out);
+}
+
+int wp5rpc_log_tail(const char *socket_path, uint8_t tail_kb, uint8_t **data_out,
+                    size_t *len_out, Wp5RpcError *err_out) {
+    if (!data_out || !len_out) return -EINVAL;
+    *data_out = NULL;
+    *len_out = 0;
+    Wp5JsonBuf p; wp5_json_init(&p);
+    wp5_json_append_cstr(&p, "{\"kb\":"); wp5_json_append_int(&p, tail_kb); wp5_json_append_cstr(&p, "}");
+    char *res = NULL;
+    int rc = wp5rpc_call(socket_path, "log.tail", p.data, WP5RPC_LOG_DOWNLOAD_TIMEOUT_MS, &res, err_out);
+    wp5_json_free(&p);
+    if (rc != 0) return rc;
+    return decode_b64_content_response(res, data_out, len_out, err_out);
+}
+
+int wp5rpc_log_truncate(const char *socket_path, Wp5RpcError *err_out) {
+    return wp5rpc_call(socket_path, "log.truncate", "{}", 20000, NULL, err_out);
 }
 
 int wp5rpc_exec_admin(const char *socket_path, const char *op_name, Wp5RpcError *err_out) {

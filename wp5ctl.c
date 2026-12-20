@@ -56,7 +56,7 @@ int wp5ctl_default_timeout_for_method(const char *method);
 static
 #endif
 int wp5ctl_default_timeout_for_method(const char *method) {
-    if (method && strcmp(method, "log.download") == 0) {
+    if (method && (strcmp(method, "log.download") == 0 || strcmp(method, "log.tail") == 0)) {
         return WP5RPC_LOG_DOWNLOAD_TIMEOUT_MS;
     }
     return WP5CTL_SLOW_TIMEOUT_MS;
@@ -96,6 +96,9 @@ static void print_usage(FILE *fp) {
         "  schedule delete <filename>\n"
         "  schedule purge\n"
         "  log download [<filename>] [-o <path>]\n"
+        "  log live [-o <path>]\n"
+        "  log tail [--kb <1..255>] [-o <path>]\n"
+        "  log truncate\n"
         "  admin <op>\n"
         "      ops: sync_conf, save_log, reset_conf, reset_rtc, purge_script,\n"
         "           eeprom_wp_on, eeprom_wp_off, format_disk, load_script,\n"
@@ -754,18 +757,13 @@ static int cmd_dst(const CtlOpts *opts, int argc, char **argv) {
     return emit_local_error(opts, "EINVAL", "Usage: wp5ctl dst {get|disable|set preset ...|set custom ...}", WP5CTL_EXIT_USAGE);
 }
 
-static int cmd_download_common(const CtlOpts *opts, const char *method, const char *filename, const char *out_path) {
-    Wp5JsonBuf p; wp5_json_init(&p);
-    if (filename && *filename) {
-        wp5_json_append_cstr(&p, "{\"filename\":"); wp5_json_append_str(&p, filename); wp5_json_append_cstr(&p, "}");
-    } else {
-        wp5_json_append_cstr(&p, "{}");
-    }
+static int cmd_download_params(const CtlOpts *opts, const char *method,
+                               const char *params_json, const char *out_path) {
     char *res = NULL;
     Wp5RpcError err;
     int default_tmo = wp5ctl_default_timeout_for_method(method);
-    int rc = wp5rpc_call(opts->sock_path, method, p.data, eff_timeout(opts, default_tmo), &res, &err);
-    wp5_json_free(&p);
+    int rc = wp5rpc_call(opts->sock_path, method, params_json ? params_json : "{}",
+                         eff_timeout(opts, default_tmo), &res, &err);
     if (rc != 0) return emit_rpc_error(opts, &err);
 
     if (opts->json_mode && (!out_path || strcmp(out_path, "-") == 0)) {
@@ -796,6 +794,18 @@ static int cmd_download_common(const CtlOpts *opts, const char *method, const ch
     }
     free(res);
     return wrc;
+}
+
+static int cmd_download_common(const CtlOpts *opts, const char *method, const char *filename, const char *out_path) {
+    Wp5JsonBuf p; wp5_json_init(&p);
+    if (filename && *filename) {
+        wp5_json_append_cstr(&p, "{\"filename\":"); wp5_json_append_str(&p, filename); wp5_json_append_cstr(&p, "}");
+    } else {
+        wp5_json_append_cstr(&p, "{}");
+    }
+    int rc = cmd_download_params(opts, method, p.data, out_path);
+    wp5_json_free(&p);
+    return rc;
 }
 
 static int cmd_schedule(const CtlOpts *opts, int argc, char **argv) {
@@ -923,23 +933,73 @@ static int cmd_schedule(const CtlOpts *opts, int argc, char **argv) {
 }
 
 static int cmd_log(const CtlOpts *opts, int argc, char **argv) {
-    if (argc < 1 || strcmp(argv[0], "download") != 0) {
-        return emit_local_error(opts, "EINVAL", "Usage: wp5ctl log download [<filename>] [-o <path>]", WP5CTL_EXIT_USAGE);
+    if (argc < 1) {
+        return emit_local_error(opts, "EINVAL",
+            "Usage: wp5ctl log {download [<filename>] [-o <path>]|live [-o <path>]|tail [--kb <1..255>] [-o <path>]|truncate}",
+            WP5CTL_EXIT_USAGE);
     }
-    const char *fname = "WittyPi5.log";
-    const char *out_path = NULL;
-    bool got_name = false;
-    for (int i = 1; i < argc; ++i) {
-        if ((strcmp(argv[i], "-o") == 0 || strcmp(argv[i], "--output") == 0) && i + 1 < argc) {
-            out_path = argv[++i];
-        } else if (!got_name && argv[i][0] != '-') {
-            fname = argv[i];
-            got_name = true;
-        } else {
-            return emit_local_error(opts, "EINVAL", "Usage: wp5ctl log download [<filename>] [-o <path>]", WP5CTL_EXIT_USAGE);
+    if (strcmp(argv[0], "download") == 0) {
+        const char *fname = "WittyPi5.log";
+        const char *out_path = NULL;
+        bool got_name = false;
+        for (int i = 1; i < argc; ++i) {
+            if ((strcmp(argv[i], "-o") == 0 || strcmp(argv[i], "--output") == 0) && i + 1 < argc) {
+                out_path = argv[++i];
+            } else if (!got_name && argv[i][0] != '-') {
+                fname = argv[i];
+                got_name = true;
+            } else {
+                return emit_local_error(opts, "EINVAL", "Usage: wp5ctl log download [<filename>] [-o <path>]", WP5CTL_EXIT_USAGE);
+            }
         }
+        return cmd_download_common(opts, "log.download", fname, out_path);
     }
-    return cmd_download_common(opts, "log.download", fname, out_path);
+    if (strcmp(argv[0], "live") == 0) {
+        const char *out_path = NULL;
+        for (int i = 1; i < argc; ++i) {
+            if ((strcmp(argv[i], "-o") == 0 || strcmp(argv[i], "--output") == 0) && i + 1 < argc) {
+                out_path = argv[++i];
+            } else {
+                return emit_local_error(opts, "EINVAL", "Usage: wp5ctl log live [-o <path>]", WP5CTL_EXIT_USAGE);
+            }
+        }
+        return cmd_download_params(opts, "log.live", "{}", out_path);
+    }
+    if (strcmp(argv[0], "tail") == 0) {
+        int kb = 8;
+        const char *out_path = NULL;
+        for (int i = 1; i < argc; ++i) {
+            if (strcmp(argv[i], "--kb") == 0 && i + 1 < argc) {
+                if (!parse_int_strict(argv[++i], &kb) || kb < 1 || kb > 255) {
+                    return emit_local_error(opts, "EINVAL", "--kb must be an integer 1..255", WP5CTL_EXIT_USAGE);
+                }
+            } else if ((strcmp(argv[i], "-o") == 0 || strcmp(argv[i], "--output") == 0) && i + 1 < argc) {
+                out_path = argv[++i];
+            } else {
+                return emit_local_error(opts, "EINVAL", "Usage: wp5ctl log tail [--kb <1..255>] [-o <path>]", WP5CTL_EXIT_USAGE);
+            }
+        }
+        char pbuf[32];
+        snprintf(pbuf, sizeof(pbuf), "{\"kb\":%d}", kb);
+        return cmd_download_params(opts, "log.tail", pbuf, out_path);
+    }
+    if (strcmp(argv[0], "truncate") == 0) {
+        if (argc != 1) {
+            return emit_local_error(opts, "EINVAL", "Usage: wp5ctl log truncate", WP5CTL_EXIT_USAGE);
+        }
+        char *res = NULL;
+        Wp5RpcError err;
+        int rc = wp5rpc_call(opts->sock_path, "log.truncate", "{}",
+                             eff_timeout(opts, wp5ctl_default_timeout_for_method("log.truncate")), &res, &err);
+        if (rc != 0) return emit_rpc_error(opts, &err);
+        if (opts->json_mode) fprintf(opts->out, "%s\n", res);
+        else fputs("Log truncated.\n", opts->out);
+        free(res);
+        return WP5CTL_EXIT_OK;
+    }
+    return emit_local_error(opts, "EINVAL",
+        "Usage: wp5ctl log {download [<filename>] [-o <path>]|live [-o <path>]|tail [--kb <1..255>] [-o <path>]|truncate}",
+        WP5CTL_EXIT_USAGE);
 }
 
 static int cmd_admin(const CtlOpts *opts, int argc, char **argv) {

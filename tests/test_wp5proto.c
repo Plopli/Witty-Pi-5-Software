@@ -141,14 +141,17 @@ static void test_method_table(void) {
     static const char *ro[] = {
         "daemon.ping", "status.get", "rtc.get", "alarm.get", "config.get",
         "dst.get", "schedule.list", "schedule.download", "log.download",
+        "log.live", "log.tail",
     };
     static const char *rw[] = {
         "rtc.sync", "alarm.set", "alarm.clear", "config.set", "dst.set",
         "dst.disable", "schedule.upload", "schedule.activate",
-        "schedule.delete", "schedule.purge", "admin.exec", "power.notify",
+        "schedule.delete", "schedule.purge", "log.truncate", "admin.exec",
+        "power.notify",
     };
 
     assert(wp5_proto_method_count() == (sizeof(ro) / sizeof(ro[0])) + (sizeof(rw) / sizeof(rw[0])));
+    assert(wp5_proto_method_count() == 24);
     for (size_t i = 0; i < sizeof(ro) / sizeof(ro[0]); ++i) {
         const Wp5RpcMethodSpec *m = wp5_proto_find_method(ro[i]);
         assert(m != NULL && !m->requires_write);
@@ -164,6 +167,8 @@ static void test_method_table(void) {
     assert(wp5_proto_code_to_errno("EACCES") == EACCES);
     assert(strcmp(wp5_proto_errno_code(EMSGSIZE), "EMSGSIZE") == 0);
     assert(wp5_proto_code_to_errno("EMSGSIZE") == EMSGSIZE);
+    assert(strcmp(wp5_proto_errno_code(-ENOTSUP), "ENOSYS") == 0);
+    assert(strcmp(wp5_proto_errno_code(-ENOSYS), "ENOSYS") == 0);
 }
 
 int main(void) {

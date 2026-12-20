@@ -20,6 +20,21 @@ typedef struct {
     bool is_transport_error;
 } Wp5RpcError;
 
+typedef struct {
+    char version[32];
+    int64_t pid;
+    bool connected;
+    char model[64];
+    bool has_fw_version;
+    char fw_version[32];
+    bool ntp_synced;
+    bool has_last_rtc_sync;
+    int64_t last_rtc_sync_epoch;
+    uint8_t ext_caps;
+} Wp5PingResult;
+
+bool wp5rpc_parse_ping_json(const char *json, Wp5PingResult *out);
+
 const char *wp5rpc_default_socket_path(void);
 
 /* Low-level call. Caller must free(*result_json_out) on success. */
@@ -52,6 +67,11 @@ int wp5rpc_delete_schedule(const char *socket_path, const char *filename, Wp5Rpc
 int wp5rpc_purge_schedule(const char *socket_path, Wp5RpcError *err_out);
 int wp5rpc_download_log(const char *socket_path, const char *filename,
                         uint8_t **data_out, size_t *len_out, Wp5RpcError *err_out);
+int wp5rpc_log_live(const char *socket_path, uint8_t **data_out,
+                    size_t *len_out, Wp5RpcError *err_out);
+int wp5rpc_log_tail(const char *socket_path, uint8_t tail_kb, uint8_t **data_out,
+                    size_t *len_out, Wp5RpcError *err_out);
+int wp5rpc_log_truncate(const char *socket_path, Wp5RpcError *err_out);
 int wp5rpc_exec_admin(const char *socket_path, const char *op_name, Wp5RpcError *err_out);
 int wp5rpc_notify_power(const char *socket_path, const char *action, Wp5RpcError *err_out);
 

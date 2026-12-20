@@ -67,9 +67,21 @@ static void prepare_download_chunk(MockWp5 *m) {
     static const char hex[] = "0123456789ABCDEF";
     size_t chunk_len = 0;
     const uint8_t *src = NULL;
+    m->active_dl_chunk_start_offset = m->active_dl_offset;
 
-    if (m->active_dl_file_idx >= 0 && m->active_dl_file_idx < MOCK_WP5_MAX_FILES &&
-        m->files[m->active_dl_file_idx].used) {
+    if (m->active_dl_is_ram) {
+        if (m->active_dl_offset < m->ram_log_len) {
+            size_t rem = m->ram_log_len - m->active_dl_offset;
+            size_t max_c = m->download_chunk_size ? m->download_chunk_size : 64;
+            if (max_c > MOCK_WP5_MAX_FILE_SIZE) max_c = MOCK_WP5_MAX_FILE_SIZE;
+            chunk_len = rem < max_c ? rem : max_c;
+            src = m->ram_log + m->active_dl_offset;
+            m->active_dl_offset += chunk_len;
+        } else {
+            m->active_dl_eof_sent = true;
+        }
+    } else if (m->active_dl_file_idx >= 0 && m->active_dl_file_idx < MOCK_WP5_MAX_FILES &&
+               m->files[m->active_dl_file_idx].used) {
         const MockWp5File *f = &m->files[m->active_dl_file_idx];
         if (m->active_dl_offset < f->size) {
             size_t rem = f->size - m->active_dl_offset;
@@ -103,6 +115,7 @@ static void prepare_download_chunk(MockWp5 *m) {
 
     m->download_len = pos;
     m->download_pos = 0;
+    m->active_dl_has_staged_chunk = true;
 }
 
 static uint8_t execute_admin_command(MockWp5 *m, uint16_t psw_cmd) {
@@ -227,17 +240,75 @@ static uint8_t execute_admin_command(MockWp5 *m, uint16_t psw_cmd) {
                 return ADMIN_STATUS_FILE_NOT_FOUND;
             }
             m->active_dl_file_idx = idx;
+            m->active_dl_is_ram = false;
             m->active_dl_offset = 0;
             m->active_dl_eof_sent = false;
+            m->active_dl_chunk_num = 0;
             prepare_download_chunk(m);
             return ADMIN_STATUS_OK;
         }
 
         case I2C_ADMIN_PWD_CMD_FILE_DOWNLOAD_NEXT: {
-            if (m->active_dl_file_idx < 0) {
+            if (!m->active_dl_is_ram && m->active_dl_file_idx < 0) {
                 return ADMIN_STATUS_FILE_NOT_FOUND;
             }
+            m->active_dl_chunk_num++;
             prepare_download_chunk(m);
+            return ADMIN_STATUS_OK;
+        }
+
+        case I2C_ADMIN_PWD_CMD_LOG_RAM_SNAPSHOT: {
+            if (m->ext_magic != WP5_EXT_MAGIC || (m->ext_caps & WP5_CAP_LOG_EXT) == 0) {
+                return ADMIN_STATUS_INVALID_PACKET;
+            }
+            m->active_dl_file_idx = -1;
+            m->active_dl_is_ram = true;
+            m->active_dl_offset = 0;
+            m->active_dl_eof_sent = false;
+            m->active_dl_chunk_num = 0;
+            prepare_download_chunk(m);
+            return ADMIN_STATUS_OK;
+        }
+
+        case I2C_ADMIN_PWD_CMD_LOG_TAIL: {
+            if (m->ext_magic != WP5_EXT_MAGIC || (m->ext_caps & WP5_CAP_LOG_EXT) == 0) {
+                return ADMIN_STATUS_INVALID_PACKET;
+            }
+            int idx = find_file_index_in_dir(m, DIRECTORY_LOG, "WittyPi5.log");
+            if (idx < 0) {
+                return ADMIN_STATUS_FILE_NOT_FOUND;
+            }
+            uint8_t tail_kb = m->ext_param ? m->ext_param : 8u;
+            size_t tail_bytes = (size_t)tail_kb * 1024u;
+            size_t fsize = m->files[idx].size;
+            m->active_dl_file_idx = idx;
+            m->active_dl_is_ram = false;
+            m->active_dl_offset = (fsize > tail_bytes) ? (fsize - tail_bytes) : 0u;
+            m->active_dl_eof_sent = false;
+            m->active_dl_chunk_num = 0;
+            prepare_download_chunk(m);
+            return ADMIN_STATUS_OK;
+        }
+
+        case I2C_ADMIN_PWD_CMD_LOG_TRUNCATE: {
+            if (m->ext_magic != WP5_EXT_MAGIC || (m->ext_caps & WP5_CAP_LOG_EXT) == 0) {
+                return ADMIN_STATUS_INVALID_PACKET;
+            }
+            int idx = find_file_index_in_dir(m, DIRECTORY_LOG, "WittyPi5.log");
+            if (idx >= 0) {
+                m->files[idx].size = 0;
+                m->files[idx].ext_data = NULL;
+                if (m->active_dl_file_idx == idx && !m->active_dl_is_ram) {
+                    m->active_dl_file_idx = -1;
+                    m->active_dl_has_staged_chunk = false;
+                    m->download_len = 0;
+                    m->download_pos = 0;
+                }
+            }
+            int idx1 = find_file_index_in_dir(m, DIRECTORY_LOG, "WittyPi5.log.1");
+            if (idx1 >= 0) {
+                m->files[idx1].used = false;
+            }
             return ADMIN_STATUS_OK;
         }
 
@@ -446,6 +517,9 @@ static bool mock_write_reg(void *ctx, int i2c_dev, uint8_t reg, uint8_t value, i
             m->upload_len = 0;
             m->download_len = 0;
             m->download_pos = 0;
+            m->active_dl_file_idx = -1;
+            m->active_dl_is_ram = false;
+            m->active_dl_has_staged_chunk = false;
         }
         m->regs[I2C_ADMIN_DIR] = value;
         return true;

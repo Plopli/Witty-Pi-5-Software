@@ -96,6 +96,11 @@ int wp5_activate_schedule(int dev, const char *filename,
 int wp5_download_remote_buffer(int dev, uint8_t dir, const char *filename,
                                uint8_t **data_out, size_t *len_out,
                                size_t max_bytes, uint8_t *admin_status_out);
+int wp5_download_ram_log(int dev, uint8_t **data_out, size_t *len_out,
+                         uint8_t *admin_status_out);
+int wp5_download_log_tail(int dev, uint8_t tail_kb, uint8_t **data_out,
+                          size_t *len_out, uint8_t *admin_status_out);
+int wp5_truncate_log(int dev, uint8_t *admin_status_out);
 int wp5_delete_schedule(int dev, const char *filename,
                         uint8_t *admin_status_out);
 int wp5_exec_admin_op(int dev, const char *op_name,

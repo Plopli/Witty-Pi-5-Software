@@ -554,6 +554,83 @@ static void test_large_log_download_256kib(const char *sock_path, const char *pi
     free(big_log);
 }
 
+static void test_log_ext_rpc_and_stock_v18_fallback(const char *sock_path, const char *pid_path, const char *lock_path) {
+    MockWp5 m;
+    mock_wp5_init(&m);
+    m.lock_file_path = lock_path;
+    m.download_chunk_size = 4000;
+    m.ram_log_len = 4200;
+    for (size_t i = 0; i < m.ram_log_len; ++i) m.ram_log[i] = (uint8_t)('0' + (i % 10));
+    uint8_t *big_log = (uint8_t *)malloc(10000);
+    assert(big_log != NULL);
+    for (size_t i = 0; i < 10000; ++i) big_log[i] = (uint8_t)('A' + (i % 26));
+    assert(mock_wp5_add_ext_file_in_dir(&m, DIRECTORY_LOG, "WittyPi5.log", big_log, 10000, false));
+    mock_wp5_install(&m);
+    set_log_mode(LOG_NONE);
+
+    ServerThreadArg arg = {
+        .sock_path = sock_path,
+        .pid_path = pid_path,
+        .lock_path = lock_path,
+        .mock = &m,
+        .tick_ms = 60000,
+        .has_auth = true,
+        .auth = {.write_group_enabled = false, .write_gid = 0},
+    };
+    AuthTestCtx ac = {.next_cred = {.pid = 1, .uid = 0, .gid = 0}};
+    arg.auth.auth_ctx = &ac;
+    arg.auth.peer_cred_override_fn = override_peer_cred;
+    pthread_t th;
+    start_server(&th, &arg);
+
+    Wp5RpcError err;
+    char *ping_json = NULL;
+    assert(wp5rpc_ping(sock_path, &ping_json, &err) == 0);
+    Wp5PingResult pr;
+    assert(wp5rpc_parse_ping_json(ping_json, &pr));
+    assert(pr.ext_caps == (WP5_CAP_LOG_EXT | WP5_CAP_TRANSFER_EXT | WP5_CAP_TELEMETRY_EXT));
+    free(ping_json);
+
+    /* Missing ext_caps in an older daemon response defaults to 0 */
+    assert(wp5rpc_parse_ping_json("{\"version\":\"5.4.0\",\"pid\":1,\"connected\":true}", &pr));
+    assert(pr.ext_caps == 0);
+
+    uint8_t *dl = NULL; size_t dl_len = 0;
+    assert(wp5rpc_log_live(sock_path, &dl, &dl_len, &err) == 0);
+    assert(dl_len == m.ram_log_len && memcmp(dl, m.ram_log, dl_len) == 0);
+    free(dl);
+
+    assert(wp5rpc_log_tail(sock_path, 1, &dl, &dl_len, &err) == 0);
+    assert(dl_len == 1024 && memcmp(dl, big_log + (10000 - 1024), 1024) == 0);
+    free(dl);
+
+    /* Unprivileged peer cannot truncate log */
+    ac.next_cred = (Wp5PeerCred){.pid = 42, .uid = 1000, .gid = 1000};
+    assert(wp5rpc_log_truncate(sock_path, &err) == -EACCES);
+    assert(strcmp(err.code, "EACCES") == 0);
+
+    ac.next_cred = (Wp5PeerCred){.pid = 1, .uid = 0, .gid = 0};
+    assert(wp5rpc_log_truncate(sock_path, &err) == 0);
+    assert(mock_wp5_find_file_in_dir(&m, DIRECTORY_LOG, "WittyPi5.log")->size == 0);
+
+    /* Stock v1.8 returns ENOSYS */
+    mock_wp5_set_stock_v18(&m);
+    assert(wp5rpc_ping(sock_path, &ping_json, &err) == 0);
+    assert(wp5rpc_parse_ping_json(ping_json, &pr) && pr.ext_caps == 0);
+    free(ping_json);
+
+    assert(wp5rpc_log_live(sock_path, &dl, &dl_len, &err) == -ENOSYS);
+    assert(strcmp(err.code, "ENOSYS") == 0);
+    assert(wp5rpc_log_tail(sock_path, 8, &dl, &dl_len, &err) == -ENOSYS);
+    assert(strcmp(err.code, "ENOSYS") == 0);
+    assert(wp5rpc_log_truncate(sock_path, &err) == -ENOSYS);
+    assert(strcmp(err.code, "ENOSYS") == 0);
+
+    stop_server(th, &arg);
+    mock_wp5_uninstall();
+    free(big_log);
+}
+
 int main(void) {
     char sock_path[64], pid_path[64], lock_path[64];
     make_temp_path(sock_path, sizeof(sock_path), "/tmp/wp5rpc_sock_XXXXXX");
@@ -564,6 +641,7 @@ int main(void) {
     test_full_rpc_lifecycle(sock_path, pid_path, lock_path);
     test_auth_matrix(sock_path, pid_path, lock_path);
     test_large_log_download_256kib(sock_path, pid_path, lock_path);
+    test_log_ext_rpc_and_stock_v18_fallback(sock_path, pid_path, lock_path);
 
     unlink(sock_path);
     unlink(pid_path);

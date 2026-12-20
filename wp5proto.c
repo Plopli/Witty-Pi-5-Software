@@ -873,6 +873,8 @@ static const Wp5RpcMethodSpec g_methods[] = {
     {"schedule.list",     false},
     {"schedule.download", false},
     {"log.download",      false},
+    {"log.live",          false},
+    {"log.tail",          false},
     /* Mutating */
     {"rtc.sync",          true},
     {"alarm.set",         true},
@@ -884,6 +886,7 @@ static const Wp5RpcMethodSpec g_methods[] = {
     {"schedule.activate", true},
     {"schedule.delete",   true},
     {"schedule.purge",    true},
+    {"log.truncate",      true},
     {"admin.exec",        true},
     {"power.notify",      true},
 };
@@ -916,6 +919,7 @@ const char *wp5_proto_errno_code(int err) {
         case EPERM:     return "EACCES";
         case ENOENT:    return "ENOENT";
         case EBUSY:     return "EBUSY";
+        case ENOTSUP:
         case ENOSYS:    return "ENOSYS";
         case EMSGSIZE:  return "EMSGSIZE";
         case ETIMEDOUT: return "ETIMEDOUT";

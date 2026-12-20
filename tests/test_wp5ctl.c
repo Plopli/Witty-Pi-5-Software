@@ -329,14 +329,49 @@ int main(void) {
     assert(strcmp(out, log_data) == 0);
     free(out); free(err);
 
-    /* Verify log.download defaults to 180 s while schedule.download stays 20 s, and --timeout overrides */
+    /* Verify log.download and log.tail default to 180 s while schedule.download stays 20 s */
     assert(wp5ctl_default_timeout_for_method("log.download") == WP5RPC_LOG_DOWNLOAD_TIMEOUT_MS);
+    assert(wp5ctl_default_timeout_for_method("log.tail") == WP5RPC_LOG_DOWNLOAD_TIMEOUT_MS);
     assert(WP5RPC_LOG_DOWNLOAD_TIMEOUT_MS == 180000);
+    assert(wp5ctl_default_timeout_for_method("log.live") == 20000);
+    assert(wp5ctl_default_timeout_for_method("log.truncate") == 20000);
     assert(wp5ctl_default_timeout_for_method("schedule.download") == 20000);
 
     char *a_log_tmo[] = {"wp5ctl", "--socket", sock_path, "--timeout", "60000", "log", "download"};
     assert(run_ctl(7, a_log_tmo, &out, &err) == 0);
     assert(strcmp(out, log_data) == 0);
+    free(out); free(err);
+
+    /* log live / tail / truncate */
+    memcpy(m.ram_log, "LIVE-RAM-DATA\n", 14);
+    m.ram_log_len = 14;
+    char *a_live[] = {"wp5ctl", "--socket", sock_path, "log", "live"};
+    assert(run_ctl(5, a_live, &out, &err) == 0);
+    assert(strcmp(out, "LIVE-RAM-DATA\n") == 0);
+    free(out); free(err);
+
+    char *a_tail[] = {"wp5ctl", "--socket", sock_path, "log", "tail", "--kb", "1"};
+    assert(run_ctl(7, a_tail, &out, &err) == 0);
+    assert(strcmp(out, log_data) == 0);
+    free(out); free(err);
+
+    char *a_tail_bad0[] = {"wp5ctl", "--socket", sock_path, "log", "tail", "--kb", "0"};
+    assert(run_ctl(7, a_tail_bad0, &out, &err) == 2);
+    free(out); free(err);
+
+    char *a_tail_bad256[] = {"wp5ctl", "--socket", sock_path, "log", "tail", "--kb", "256"};
+    assert(run_ctl(7, a_tail_bad256, &out, &err) == 2);
+    free(out); free(err);
+
+    /* Unprivileged peer cannot truncate log */
+    ac.next_cred = (Wp5PeerCred){.pid = 42, .uid = 1000, .gid = 1000};
+    char *a_trunc[] = {"wp5ctl", "--socket", sock_path, "log", "truncate"};
+    assert(run_ctl(5, a_trunc, &out, &err) == 1);
+    assert(strstr(err, "EACCES") != NULL);
+    free(out); free(err);
+
+    ac.next_cred = (Wp5PeerCred){.pid = 42, .uid = 0, .gid = 0};
+    assert(run_ctl(5, a_trunc, &out, &err) == 0);
     free(out); free(err);
 
     /* 7. admin sync_conf + invalid admin op */

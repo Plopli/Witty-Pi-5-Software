@@ -457,6 +457,7 @@ static const char *admin_err_message(int rc, uint8_t st, const char *fallback) {
     if (st != ADMIN_STATUS_OK && st != ADMIN_STATUS_UNKNOWN) {
         return wp5_admin_status_str(st);
     }
+    if (rc == -ENOTSUP || rc == -ENOSYS) return "Extended firmware capability not supported";
     if (rc == -ETIMEDOUT) return "Admin command timed out";
     if (rc == -EMSGSIZE)  return "Payload exceeds maximum allowed size";
     if (rc == -ENOMEM)    return "Out of memory";
@@ -520,6 +521,10 @@ int wp5d_api_dispatch_line(const char *line, size_t len, const Wp5dAuthConfig *a
         if (rt->has_cached_status && rt->cached_status.has_fw_version) {
             snprintf(fw, sizeof(fw), "%d.%d", rt->cached_status.fw_major, rt->cached_status.fw_minor);
         }
+        uint8_t ext_caps = 0;
+        if (rt->cur_model > MODEL_UNKNOWN) {
+            (void)wp5_probe_ext_caps(dev, &ext_caps, NULL);
+        }
         begin_ok(out, id_raw, id_len);
         wp5_json_append_cstr(out, "{\"version\":"); wp5_json_append_str(out, SOFTWARE_VERSION_STR);
         wp5_json_append_cstr(out, ",\"pid\":"); wp5_json_append_int(out, getpid());
@@ -527,6 +532,7 @@ int wp5d_api_dispatch_line(const char *line, size_t len, const Wp5dAuthConfig *a
         wp5_json_append_cstr(out, ",\"model\":"); wp5_json_append_str(out, mname);
         wp5_json_append_cstr(out, ",\"fw_version\":");
         if (fw[0]) wp5_json_append_str(out, fw); else wp5_json_append_null(out);
+        wp5_json_append_cstr(out, ",\"ext_caps\":"); wp5_json_append_int(out, ext_caps);
         wp5_json_append_cstr(out, ",\"ntp_synced\":"); wp5_json_append_bool(out, wp5d_runtime_is_ntp_synced(rt));
         wp5_json_append_cstr(out, ",\"last_rtc_sync_epoch\":");
         if (rt->has_last_rtc_sync) wp5_json_append_int(out, rt->last_rtc_sync_epoch);
@@ -903,6 +909,72 @@ int wp5d_api_dispatch_line(const char *line, size_t len, const Wp5dAuthConfig *a
                 free(data);
             }
             free(fname);
+        }
+    } else if (strcmp(method, "log.live") == 0) {
+        uint8_t *data = NULL;
+        size_t data_len = 0;
+        uint8_t st = ADMIN_STATUS_UNKNOWN;
+        int rc = wp5_download_ram_log(dev, &data, &data_len, &st);
+        if (rc != 0) {
+            build_err_from_rc(out, id_raw, id_len, rc,
+                              admin_err_message(rc, st, "Failed to read live RAM log"));
+        } else {
+            char *b64 = NULL;
+            size_t b64_len = 0;
+            if (wp5_base64_encode(data, data_len, &b64, &b64_len) != 0) {
+                wp5_proto_build_error(out, id_raw, id_len, "EIO", "Base64 encode failed");
+            } else {
+                begin_ok(out, id_raw, id_len);
+                wp5_json_append_cstr(out, "{\"bytes\":"); wp5_json_append_int(out, (int64_t)data_len);
+                wp5_json_append_cstr(out, ",\"content_base64\":"); wp5_json_append_str_len(out, b64, b64_len);
+                wp5_json_append_cstr(out, "}");
+                end_ok(out);
+                free(b64);
+            }
+            free(data);
+        }
+    } else if (strcmp(method, "log.tail") == 0) {
+        int64_t kb = 8;
+        if (wp5_json_obj_get(params, plen, "kb", &v, &vl)) {
+            if (!wp5_json_parse_int64(v, vl, &kb) || kb < 0 || kb > 255) {
+                wp5_proto_build_error(out, id_raw, id_len, "EINVAL", "kb must be an integer 0..255");
+                free(method);
+                return 0;
+            }
+        }
+        uint8_t *data = NULL;
+        size_t data_len = 0;
+        uint8_t st = ADMIN_STATUS_UNKNOWN;
+        int rc = wp5_download_log_tail(dev, (uint8_t)kb, &data, &data_len, &st);
+        if (rc != 0) {
+            build_err_from_rc(out, id_raw, id_len, rc,
+                              admin_err_message(rc, st, "Failed to read log tail"));
+        } else {
+            char *b64 = NULL;
+            size_t b64_len = 0;
+            if (wp5_base64_encode(data, data_len, &b64, &b64_len) != 0) {
+                wp5_proto_build_error(out, id_raw, id_len, "EIO", "Base64 encode failed");
+            } else {
+                begin_ok(out, id_raw, id_len);
+                wp5_json_append_cstr(out, "{\"kb\":"); wp5_json_append_int(out, kb);
+                wp5_json_append_cstr(out, ",\"bytes\":"); wp5_json_append_int(out, (int64_t)data_len);
+                wp5_json_append_cstr(out, ",\"content_base64\":"); wp5_json_append_str_len(out, b64, b64_len);
+                wp5_json_append_cstr(out, "}");
+                end_ok(out);
+                free(b64);
+            }
+            free(data);
+        }
+    } else if (strcmp(method, "log.truncate") == 0) {
+        uint8_t st = ADMIN_STATUS_UNKNOWN;
+        int rc = wp5_truncate_log(dev, &st);
+        if (rc != 0) {
+            build_err_from_rc(out, id_raw, id_len, rc,
+                              admin_err_message(rc, st, "Failed to truncate log"));
+        } else {
+            begin_ok(out, id_raw, id_len);
+            wp5_json_append_cstr(out, "{\"truncated\":true}");
+            end_ok(out);
         }
     } else if (strcmp(method, "schedule.delete") == 0) {
         char *fname = NULL;
