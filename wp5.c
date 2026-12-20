@@ -54,7 +54,9 @@ int model = MODEL_UNKNOWN;
 static int wp5_app_lock_fd = -1;
 
 static bool acquire_wp5_app_lock(void) {
-    wp5_app_lock_fd = open(WP5_APP_LOCK_FILE, O_CREAT | O_RDWR, 0644);
+    mode_t old_umask = umask(0);
+    wp5_app_lock_fd = open(WP5_APP_LOCK_FILE, O_CREAT | O_RDWR, 0666);
+    umask(old_umask);
     if (wp5_app_lock_fd < 0) {
         return false;
     }
@@ -81,6 +83,7 @@ static void release_wp5_app_lock(void) {
  * Signal handler
  */
 void handle_signal(int signum) {
+    (void)signum;
     
     running = false;
     
@@ -100,7 +103,7 @@ char input_charactor(void) {
     int c;
     input_char = getchar();
     while ((c = getchar()) != '\n' && c != EOF);
-	return input_char;
+    return input_char;
 }
 
 
@@ -1868,7 +1871,7 @@ void configure_recovery_voltage_threshold(void) {
  * Format temperature action message
  * 
  * @param below true for below temperature action, false for over temperature action
- * @param action Action value (1=Shutdown, 2=Startup), use -1 to get current value
+ * @param action Action value (1=Startup, 2=Shutdown), use -1 to get current value
  * @param temperature Temperature threshold
  * @param buffer The pointer to buffer
  * @param buf_size The size of buffer
@@ -1908,7 +1911,11 @@ void configure_over_temperature_action(void) {
         return;
     }
     
-	oa = input[0] - '0';
+    if (!is_valid_integer_in_range(input, 0, 2, &oa)) {
+        printf("  Please input 0, 1 or 2...\n");
+        sleep(2);
+        return;
+    }
     if (oa == TEMP_ACTION_NONE) {
 		i2c_set(-1, I2C_CONF_OVER_TEMP_ACTION, 0);
         sleep(2);
@@ -1953,7 +1960,11 @@ void configure_below_temperature_action(void) {
         return;
     }
 	
-	ba = input[0] - '0';
+    if (!is_valid_integer_in_range(input, 0, 2, &ba)) {
+        printf("  Please input 0, 1 or 2...\n");
+        sleep(2);
+        return;
+    }
     if (ba == TEMP_ACTION_NONE) {
         i2c_set(-1, I2C_CONF_BELOW_TEMP_ACTION, 0);
         sleep(2);
@@ -2273,7 +2284,7 @@ void other_settings(void) {
     
     // [9] I-OUT adjustment
     uint8_t ioutAdj = i2c_get(i2c_dev, I2C_CONF_ADJ_IOUT);
-    float ioutAdj_float = (float)(int8_t)ioutAdj / 100.0f;
+    float ioutAdj_float = (float)(int8_t)ioutAdj / 1000.0f;
     printf("  [ 9] I-OUT adjustment [%+.3fA]\n", ioutAdj_float);
 	
 	// [10] Power source setting
