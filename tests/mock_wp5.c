@@ -1,0 +1,534 @@
+#define _GNU_SOURCE
+#include "tests/mock_wp5.h"
+
+#include <ctype.h>
+#include <errno.h>
+#include <stdio.h>
+#include <string.h>
+
+static void write_crc_hex(uint8_t crc, uint8_t out[2]) {
+    static const char hex[] = "0123456789ABCDEF";
+    out[0] = (uint8_t)hex[(crc >> 4) & 0x0F];
+    out[1] = (uint8_t)hex[crc & 0x0F];
+}
+
+static int parse_hex_nibble(uint8_t ch) {
+    if (ch >= '0' && ch <= '9') return ch - '0';
+    if (ch >= 'A' && ch <= 'F') return ch - 'A' + 10;
+    if (ch >= 'a' && ch <= 'f') return ch - 'a' + 10;
+    return -1;
+}
+
+static bool parse_and_verify_upload_crc(const uint8_t *buf, size_t len,
+                                        size_t *first_delim, size_t *last_delim) {
+    if (len < 6 || buf[0] != PACKET_BEGIN || buf[len - 1] != PACKET_END) {
+        return false;
+    }
+    int first = -1;
+    int last = -1;
+    for (size_t i = 1; i + 1 < len; ++i) {
+        if (buf[i] == PACKET_DELIMITER) {
+            if (first < 0) first = (int)i;
+            last = (int)i;
+        }
+    }
+    if (first < 2 || last < first || (size_t)(last + 3) != len - 1) {
+        return false;
+    }
+    int hi = parse_hex_nibble(buf[last + 1]);
+    int lo = parse_hex_nibble(buf[last + 2]);
+    if (hi < 0 || lo < 0) {
+        return false;
+    }
+    uint8_t expected = (uint8_t)((hi << 4) | lo);
+    uint8_t actual = calculate_crc8(buf, (size_t)(last + 1));
+    if (expected != actual) {
+        return false;
+    }
+    if (first_delim) *first_delim = (size_t)first;
+    if (last_delim) *last_delim = (size_t)last;
+    return true;
+}
+
+static int find_file_index(const MockWp5 *m, const char *name) {
+    for (int i = 0; i < MOCK_WP5_MAX_FILES; ++i) {
+        if (m->files[i].used && strcmp(m->files[i].name, name) == 0) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+static void prepare_download_chunk(MockWp5 *m) {
+    static const char hex[] = "0123456789ABCDEF";
+    size_t chunk_len = 0;
+    const uint8_t *src = NULL;
+
+    if (m->active_dl_file_idx >= 0 && m->active_dl_file_idx < MOCK_WP5_MAX_FILES &&
+        m->files[m->active_dl_file_idx].used) {
+        const MockWp5File *f = &m->files[m->active_dl_file_idx];
+        if (m->active_dl_offset < f->size) {
+            size_t rem = f->size - m->active_dl_offset;
+            size_t max_c = m->download_chunk_size ? m->download_chunk_size : 64;
+            if (max_c > MOCK_WP5_MAX_FILE_SIZE) max_c = MOCK_WP5_MAX_FILE_SIZE;
+            chunk_len = rem < max_c ? rem : max_c;
+            src = f->data + m->active_dl_offset;
+            m->active_dl_offset += chunk_len;
+        } else {
+            m->active_dl_eof_sent = true;
+        }
+    }
+
+    size_t pos = 0;
+    m->download_buf[pos++] = PACKET_BEGIN;
+    m->download_buf[pos++] = (uint8_t)hex[(chunk_len >> 12) & 0x0F];
+    m->download_buf[pos++] = (uint8_t)hex[(chunk_len >> 8) & 0x0F];
+    m->download_buf[pos++] = (uint8_t)hex[(chunk_len >> 4) & 0x0F];
+    m->download_buf[pos++] = (uint8_t)hex[chunk_len & 0x0F];
+    m->download_buf[pos++] = PACKET_DELIMITER;
+    if (chunk_len > 0 && src != NULL) {
+        memcpy(m->download_buf + pos, src, chunk_len);
+        pos += chunk_len;
+    }
+    m->download_buf[pos++] = PACKET_DELIMITER;
+    uint8_t crc = calculate_crc8(m->download_buf, pos);
+    write_crc_hex(crc, m->download_buf + pos);
+    pos += 2;
+    m->download_buf[pos++] = PACKET_END;
+
+    m->download_len = pos;
+    m->download_pos = 0;
+}
+
+static uint8_t execute_admin_command(MockWp5 *m, uint16_t psw_cmd) {
+    if (m->admin_override_status_enabled) {
+        return m->admin_override_status;
+    }
+
+    switch (psw_cmd) {
+        case I2C_ADMIN_PWD_CMD_LIST_FILES: {
+            if (m->regs[I2C_ADMIN_DIR] < DIRECTORY_ROOT ||
+                m->regs[I2C_ADMIN_DIR] > DIRECTORY_SCHEDULE) {
+                return ADMIN_STATUS_INVALID_DIRECTORY;
+            }
+            size_t pos = 0;
+            m->download_buf[pos++] = LIST_BEGIN;
+            if (m->regs[I2C_ADMIN_DIR] == DIRECTORY_SCHEDULE) {
+                for (int i = 0; i < MOCK_WP5_MAX_FILES; ++i) {
+                    if (!m->files[i].used) continue;
+                    size_t nlen = strlen(m->files[i].name);
+                    if (pos + nlen + 4 >= MOCK_WP5_BUF_SIZE) break;
+                    memcpy(m->download_buf + pos, m->files[i].name, nlen);
+                    pos += nlen;
+                    m->download_buf[pos++] = LIST_DELIMITER;
+                }
+            }
+            if (pos == 1) {
+                m->download_buf[pos++] = LIST_DELIMITER;
+            }
+            uint8_t crc = calculate_crc8(m->download_buf, pos);
+            write_crc_hex(crc, m->download_buf + pos);
+            pos += 2;
+            m->download_buf[pos++] = LIST_END;
+            m->download_len = pos;
+            m->download_pos = 0;
+            return ADMIN_STATUS_OK;
+        }
+
+        case I2C_ADMIN_PWD_CMD_FILE_UPLOAD: {
+            if (m->regs[I2C_ADMIN_DIR] != DIRECTORY_SCHEDULE) {
+                return ADMIN_STATUS_INVALID_DIRECTORY;
+            }
+            size_t first = 0, last = 0;
+            if (!parse_and_verify_upload_crc(m->upload_buf, m->upload_len, &first, &last) ||
+                last <= first) {
+                return ADMIN_STATUS_INVALID_PACKET;
+            }
+            size_t name_len = first - 1;
+            size_t content_len = last - first - 1;
+            if (name_len == 0 || name_len >= MOCK_WP5_MAX_NAME_LEN) {
+                return ADMIN_STATUS_INVALID_PACKET;
+            }
+            if (content_len > MOCK_WP5_MAX_FILE_SIZE) {
+                return ADMIN_STATUS_FILE_TOO_LARGE;
+            }
+            char name[MOCK_WP5_MAX_NAME_LEN];
+            memcpy(name, m->upload_buf + 1, name_len);
+            name[name_len] = '\0';
+            if (!mock_wp5_add_file(m, name, m->upload_buf + first + 1, content_len, false)) {
+                return ADMIN_STATUS_IO_ERROR;
+            }
+            return ADMIN_STATUS_OK;
+        }
+
+        case I2C_ADMIN_PWD_CMD_FILE_DOWNLOAD: {
+            if (m->regs[I2C_ADMIN_DIR] != DIRECTORY_SCHEDULE) {
+                return ADMIN_STATUS_INVALID_DIRECTORY;
+            }
+            size_t first = 0, last = 0;
+            if (!parse_and_verify_upload_crc(m->upload_buf, m->upload_len, &first, &last) ||
+                first != last) {
+                return ADMIN_STATUS_INVALID_PACKET;
+            }
+            size_t name_len = first - 1;
+            if (name_len == 0 || name_len >= MOCK_WP5_MAX_NAME_LEN) {
+                return ADMIN_STATUS_INVALID_PACKET;
+            }
+            char name[MOCK_WP5_MAX_NAME_LEN];
+            memcpy(name, m->upload_buf + 1, name_len);
+            name[name_len] = '\0';
+            int idx = find_file_index(m, name);
+            if (idx < 0) {
+                return ADMIN_STATUS_FILE_NOT_FOUND;
+            }
+            m->active_dl_file_idx = idx;
+            m->active_dl_offset = 0;
+            m->active_dl_eof_sent = false;
+            prepare_download_chunk(m);
+            return ADMIN_STATUS_OK;
+        }
+
+        case I2C_ADMIN_PWD_CMD_FILE_DOWNLOAD_NEXT: {
+            if (m->active_dl_file_idx < 0) {
+                return ADMIN_STATUS_FILE_NOT_FOUND;
+            }
+            prepare_download_chunk(m);
+            return ADMIN_STATUS_OK;
+        }
+
+        case I2C_ADMIN_PWD_CMD_FILE_DELETE: {
+            if (m->regs[I2C_ADMIN_DIR] != DIRECTORY_SCHEDULE) {
+                return ADMIN_STATUS_INVALID_DIRECTORY;
+            }
+            size_t first = 0, last = 0;
+            if (!parse_and_verify_upload_crc(m->upload_buf, m->upload_len, &first, &last) ||
+                first != last) {
+                return ADMIN_STATUS_INVALID_PACKET;
+            }
+            size_t name_len = first - 1;
+            if (name_len == 0 || name_len >= MOCK_WP5_MAX_NAME_LEN) {
+                return ADMIN_STATUS_INVALID_PACKET;
+            }
+            char name[MOCK_WP5_MAX_NAME_LEN];
+            memcpy(name, m->upload_buf + 1, name_len);
+            name[name_len] = '\0';
+            int idx = find_file_index(m, name);
+            if (idx < 0) {
+                return ADMIN_STATUS_FILE_NOT_FOUND;
+            }
+            if (m->files[idx].active) {
+                return ADMIN_STATUS_CANNOT_DELETE_ACTIVE;
+            }
+            m->files[idx].used = false;
+            return ADMIN_STATUS_OK;
+        }
+
+        default:
+            return ADMIN_STATUS_OK;
+    }
+}
+
+static bool mock_read_reg(void *ctx, int i2c_dev, uint8_t reg, uint8_t *value, int *err_out) {
+    (void)i2c_dev;
+    MockWp5 *m = (MockWp5 *)ctx;
+
+    m->total_reads++;
+    if (reg < MOCK_WP5_REG_COUNT) {
+        m->reg_reads[reg]++;
+    }
+
+    if (m->now_monotonic_us < m->nack_until_us) {
+        if (err_out) *err_out = m->nack_window_errno ? m->nack_window_errno : ENXIO;
+        return false;
+    }
+    if (m->read_nack_count > 0) {
+        m->read_nack_count--;
+        if (err_out) *err_out = m->read_nack_errno ? m->read_nack_errno : ENXIO;
+        return false;
+    }
+    if (reg >= MOCK_WP5_REG_COUNT) {
+        if (err_out) *err_out = EREMOTEIO;
+        return false;
+    }
+
+    if (m->glitch_read_reg == (int)reg && m->glitch_read_count > 0) {
+        m->glitch_read_count--;
+        *value = m->glitch_read_value;
+        return true;
+    }
+
+    /* Admin context busy-poll simulation */
+    if (reg == I2C_ADMIN_CONTEXT) {
+        if (m->admin_busy_polls_remaining > 0) {
+            m->admin_busy_polls_remaining--;
+            *value = ADMIN_STATUS_BUSY;
+            if (m->admin_busy_polls_remaining == 0) {
+                m->regs[I2C_ADMIN_CONTEXT] = m->admin_final_status;
+            }
+            return true;
+        }
+        *value = m->regs[I2C_ADMIN_CONTEXT];
+        return true;
+    }
+
+    /* Admin download stream */
+    if (reg == I2C_ADMIN_DOWNLOAD) {
+        if (m->download_pos < m->download_len) {
+            *value = m->download_buf[m->download_pos++];
+        } else {
+            *value = 0;
+        }
+        return true;
+    }
+
+    /* ADC coherent MSB-latches-LSB emulation (0x03..0x0A) */
+    if (reg >= I2C_VUSB_MV_MSB && reg <= I2C_IOUT_MA_LSB) {
+        int ch = (reg - I2C_VUSB_MV_MSB) / 2;
+        if ((reg - I2C_VUSB_MV_MSB) % 2 == 0) {
+            m->adc_latched_lsb[ch] = m->regs[reg + 1];
+            *value = m->regs[reg];
+            if (m->mutate_lsb_on_next_read) {
+                m->mutate_lsb_on_next_read = false;
+                m->adc_latched_lsb[ch] = m->mutated_lsb_value;
+            }
+        } else {
+            *value = m->adc_latched_lsb[ch];
+        }
+        return true;
+    }
+
+    /* TMP112 coherent MSB-latches-LSB emulation (0x60..0x67) */
+    if (reg >= I2C_VREG_TMP112_TEMP_MSB && reg <= I2C_VREG_TMP112_THIGH_LSB) {
+        int ch = (reg - I2C_VREG_TMP112_TEMP_MSB) / 2;
+        if ((reg - I2C_VREG_TMP112_TEMP_MSB) % 2 == 0) {
+            m->tmp112_latched_lsb[ch] = m->regs[reg + 1];
+            *value = m->regs[reg];
+            if (m->mutate_lsb_on_next_read) {
+                m->mutate_lsb_on_next_read = false;
+                m->tmp112_latched_lsb[ch] = m->mutated_lsb_value;
+            }
+        } else {
+            *value = m->tmp112_latched_lsb[ch];
+        }
+        return true;
+    }
+
+    *value = m->regs[reg];
+
+    /* Optional DST_APPLIED flip after RTC year read (simulates concurrent transition) */
+    if (reg == I2C_VREG_RX8025_YEAR && m->flip_dst_applied_on_rtc_read) {
+        m->flip_dst_applied_on_rtc_read = false;
+        m->regs[I2C_CONF_DST_APPLIED] = m->regs[I2C_CONF_DST_APPLIED] ? 0 : 1;
+    }
+
+    return true;
+}
+
+static bool mock_write_reg(void *ctx, int i2c_dev, uint8_t reg, uint8_t value, int *err_out) {
+    (void)i2c_dev;
+    MockWp5 *m = (MockWp5 *)ctx;
+
+    m->total_writes++;
+    if (reg < MOCK_WP5_REG_COUNT) {
+        m->reg_writes[reg]++;
+    }
+
+    if (m->now_monotonic_us < m->nack_until_us) {
+        if (err_out) *err_out = m->nack_window_errno ? m->nack_window_errno : ENXIO;
+        return false;
+    }
+    if (m->write_nack_count > 0) {
+        m->write_nack_count--;
+        if (err_out) *err_out = m->write_nack_errno ? m->write_nack_errno : ENXIO;
+        return false;
+    }
+    if (m->fail_write_reg == (int)reg) {
+        if (m->fail_write_seen >= m->fail_write_after_n) {
+            if (err_out) *err_out = m->fail_write_errno ? m->fail_write_errno : EREMOTEIO;
+            return false;
+        }
+        m->fail_write_seen++;
+    }
+    if (reg >= MOCK_WP5_REG_COUNT) {
+        if (err_out) *err_out = EREMOTEIO;
+        return false;
+    }
+
+    /* Read-only status registers and TMP112 TEMP ignore writes */
+    if (reg < I2C_CONF_FIRST ||
+        reg == I2C_VREG_TMP112_TEMP_MSB ||
+        reg == I2C_VREG_TMP112_TEMP_LSB) {
+        return true;
+    }
+
+    if (reg == I2C_ADMIN_DIR) {
+        if (m->regs[I2C_ADMIN_DIR] != value) {
+            m->upload_len = 0;
+            m->download_len = 0;
+            m->download_pos = 0;
+        }
+        m->regs[I2C_ADMIN_DIR] = value;
+        return true;
+    }
+
+    if (reg == I2C_ADMIN_UPLOAD) {
+        if (value == PACKET_BEGIN) {
+            m->upload_len = 0;
+        }
+        if (m->upload_len < MOCK_WP5_BUF_SIZE) {
+            m->upload_buf[m->upload_len++] = value;
+        }
+        return true;
+    }
+
+    if (reg == I2C_ADMIN_COMMAND) {
+        uint16_t psw_cmd = (uint16_t)(((uint16_t)m->regs[I2C_ADMIN_PASSWORD] << 8) | value);
+        m->regs[I2C_ADMIN_PASSWORD] = 0;
+        m->regs[I2C_ADMIN_COMMAND] = 0;
+
+        uint8_t status = execute_admin_command(m, psw_cmd);
+        m->admin_final_status = status;
+        if (m->admin_busy_polls_remaining > 0) {
+            m->regs[I2C_ADMIN_CONTEXT] = ADMIN_STATUS_BUSY;
+        } else {
+            m->regs[I2C_ADMIN_CONTEXT] = status;
+        }
+        return true;
+    }
+
+    m->regs[reg] = value;
+    return true;
+}
+
+static uint64_t mock_monotonic_ms(void *ctx) {
+    MockWp5 *m = (MockWp5 *)ctx;
+    return m->now_monotonic_us / 1000ULL;
+}
+
+static void mock_sleep_us(void *ctx, unsigned int usec) {
+    MockWp5 *m = (MockWp5 *)ctx;
+    m->now_monotonic_us += (uint64_t)usec;
+}
+
+static time_t mock_wall_time(void *ctx) {
+    MockWp5 *m = (MockWp5 *)ctx;
+    return m->wall_time_sec;
+}
+
+static bool mock_set_system_clock(void *ctx, time_t instant) {
+    MockWp5 *m = (MockWp5 *)ctx;
+    m->set_clock_called = true;
+    m->set_clock_value = instant;
+    return !m->set_clock_should_fail;
+}
+
+void mock_wp5_init(MockWp5 *m) {
+    memset(m, 0, sizeof(*m));
+    m->regs[I2C_FW_ID] = FW_ID_WITTYPI_5;
+    m->regs[I2C_FW_VERSION_MAJOR] = 1;
+    m->regs[I2C_FW_VERSION_MINOR] = 8;
+    m->regs[I2C_POWER_MODE] = POWER_VIA_USB;
+    m->regs[I2C_RPI_STATE] = 2; /* STATE_ON */
+    m->regs[I2C_CONF_ADDRESS] = I2C_SLAVE_ADDR;
+    m->regs[I2C_CONF_DEFAULT_ON_DELAY] = 255;
+    m->regs[I2C_CONF_POWER_CUT_DELAY] = 15;
+    m->regs[I2C_CONF_PULSE_INTERVAL] = 10;
+    m->regs[I2C_CONF_BLINK_LED] = 100;
+    m->regs[I2C_CONF_LOG_TO_FILE] = 1;
+    m->regs[I2C_CONF_BOOTSEL_FTY_RST] = 1;
+    m->regs[I2C_CONF_SYS_CLOCK_MHZ] = 48;
+    m->regs[I2C_CONF_VOLTAGE_CONFIRM_COUNT] = 2;
+    m->regs[I2C_ADMIN_CONTEXT] = ADMIN_STATUS_OK;
+
+    m->fail_write_reg = -1;
+    m->glitch_read_reg = -1;
+    m->active_dl_file_idx = -1;
+    m->download_chunk_size = 64;
+    m->read_nack_errno = ENXIO;
+    m->write_nack_errno = ENXIO;
+    m->nack_window_errno = EREMOTEIO;
+    m->fail_write_errno = EREMOTEIO;
+    m->now_monotonic_us = 1000000ULL;
+    m->wall_time_sec = 1780000000;
+}
+
+void mock_wp5_set_model(MockWp5 *m, uint8_t fw_id) {
+    m->regs[I2C_FW_ID] = fw_id;
+}
+
+void mock_wp5_set_fw_version(MockWp5 *m, uint8_t major, uint8_t minor) {
+    m->regs[I2C_FW_VERSION_MAJOR] = major;
+    m->regs[I2C_FW_VERSION_MINOR] = minor;
+}
+
+void mock_wp5_set_adc(MockWp5 *m, uint8_t msb_reg, uint16_t raw_mv_or_ma) {
+    m->regs[msb_reg] = (uint8_t)((raw_mv_or_ma >> 8) & 0xFF);
+    m->regs[msb_reg + 1] = (uint8_t)(raw_mv_or_ma & 0xFF);
+}
+
+void mock_wp5_set_temperature_c(MockWp5 *m, float celsius) {
+    /* TMP112 12-bit left-justified in 16 bits, 0.0625 C/LSB */
+    int32_t counts = (int32_t)(celsius * 16.0f + (celsius >= 0.0f ? 0.5f : -0.5f));
+    uint16_t raw = (uint16_t)(((uint32_t)counts & 0x0FFFu) << 4);
+    m->regs[I2C_VREG_TMP112_TEMP_MSB] = (uint8_t)((raw >> 8) & 0xFF);
+    m->regs[I2C_VREG_TMP112_TEMP_LSB] = (uint8_t)(raw & 0xFF);
+}
+
+void mock_wp5_set_rtc_from_tm(MockWp5 *m, const struct tm *local) {
+    m->regs[I2C_VREG_RX8025_YEAR] = dec_to_bcd((uint8_t)(local->tm_year + 1900 - 2000));
+    m->regs[I2C_VREG_RX8025_MONTH] = dec_to_bcd((uint8_t)(local->tm_mon + 1));
+    m->regs[I2C_VREG_RX8025_DAY] = dec_to_bcd((uint8_t)local->tm_mday);
+    m->regs[I2C_VREG_RX8025_WEEKDAY] = (uint8_t)BIT_VALUE(local->tm_wday);
+    m->regs[I2C_VREG_RX8025_HOUR] = dec_to_bcd((uint8_t)local->tm_hour);
+    m->regs[I2C_VREG_RX8025_MIN] = dec_to_bcd((uint8_t)local->tm_min);
+    m->regs[I2C_VREG_RX8025_SEC] = dec_to_bcd((uint8_t)local->tm_sec);
+}
+
+bool mock_wp5_add_file(MockWp5 *m, const char *name, const uint8_t *data, size_t size, bool active) {
+    if (!name || size > MOCK_WP5_MAX_FILE_SIZE || strlen(name) >= MOCK_WP5_MAX_NAME_LEN) {
+        return false;
+    }
+    int idx = find_file_index(m, name);
+    if (idx < 0) {
+        for (int i = 0; i < MOCK_WP5_MAX_FILES; ++i) {
+            if (!m->files[i].used) {
+                idx = i;
+                break;
+            }
+        }
+    }
+    if (idx < 0) {
+        return false;
+    }
+    m->files[idx].used = true;
+    m->files[idx].active = active;
+    snprintf(m->files[idx].name, sizeof(m->files[idx].name), "%s", name);
+    if (size > 0 && data != NULL) {
+        memcpy(m->files[idx].data, data, size);
+    }
+    m->files[idx].size = size;
+    return true;
+}
+
+const MockWp5File *mock_wp5_find_file(const MockWp5 *m, const char *name) {
+    int idx = find_file_index(m, name);
+    return idx >= 0 ? &m->files[idx] : NULL;
+}
+
+void mock_wp5_install(MockWp5 *m) {
+    Wp5TestHooks hooks = {
+        .ctx = m,
+        .i2c_read_reg = mock_read_reg,
+        .i2c_write_reg = mock_write_reg,
+        .lock_file_path = m->lock_file_path,
+        .monotonic_ms = mock_monotonic_ms,
+        .sleep_us = mock_sleep_us,
+        .wall_time = mock_wall_time,
+        .set_system_clock = mock_set_system_clock,
+    };
+    wp5_set_test_hooks(&hooks);
+}
+
+void mock_wp5_uninstall(void) {
+    wp5_reset_test_hooks();
+}
