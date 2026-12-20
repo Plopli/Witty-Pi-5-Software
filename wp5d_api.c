@@ -453,6 +453,17 @@ static void build_err_from_rc(Wp5JsonBuf *out, const char *id_raw, size_t id_len
     wp5_proto_build_error(out, id_raw, id_len, wp5_proto_errno_code(rc), msg);
 }
 
+static const char *admin_err_message(int rc, uint8_t st, const char *fallback) {
+    if (st != ADMIN_STATUS_OK && st != ADMIN_STATUS_UNKNOWN) {
+        return wp5_admin_status_str(st);
+    }
+    if (rc == -ETIMEDOUT) return "Admin command timed out";
+    if (rc == -EMSGSIZE)  return "Payload exceeds maximum allowed size";
+    if (rc == -ENOMEM)    return "Out of memory";
+    if (rc == -EINVAL)    return "Invalid argument";
+    return fallback ? fallback : "I2C transfer failed";
+}
+
 int wp5d_api_dispatch_line(const char *line, size_t len, const Wp5dAuthConfig *auth,
                            const Wp5PeerCred *cred, Wp5dRuntime *rt, Wp5JsonBuf *out) {
     if (!line || !rt || !out) return -EINVAL;
@@ -822,7 +833,8 @@ int wp5d_api_dispatch_line(const char *line, size_t len, const Wp5dAuthConfig *a
             uint8_t st = ADMIN_STATUS_UNKNOWN;
             int rc = wp5_upload_schedule_buffer(dev, fname, data, data_len, &st);
             if (rc != 0) {
-                build_err_from_rc(out, id_raw, id_len, rc, wp5_admin_status_str(st));
+                build_err_from_rc(out, id_raw, id_len, rc,
+                                  admin_err_message(rc, st, "Failed to upload schedule file"));
             } else {
                 begin_ok(out, id_raw, id_len);
                 wp5_json_append_cstr(out, "{\"filename\":"); wp5_json_append_str(out, fname);
@@ -840,7 +852,8 @@ int wp5d_api_dispatch_line(const char *line, size_t len, const Wp5dAuthConfig *a
             uint8_t st = ADMIN_STATUS_UNKNOWN;
             int rc = wp5_activate_schedule(dev, fname, &st);
             if (rc != 0) {
-                build_err_from_rc(out, id_raw, id_len, rc, wp5_admin_status_str(st));
+                build_err_from_rc(out, id_raw, id_len, rc,
+                                  admin_err_message(rc, st, "Failed to activate schedule file"));
             } else {
                 rt->has_cached_status = false;
                 begin_ok(out, id_raw, id_len);
@@ -869,7 +882,8 @@ int wp5d_api_dispatch_line(const char *line, size_t len, const Wp5dAuthConfig *a
             int rc = wp5_download_remote_buffer(dev, dir, fname, &data, &data_len,
                                                 WP5_OPS_MAX_DOWNLOAD_BYTES, &st);
             if (rc != 0) {
-                build_err_from_rc(out, id_raw, id_len, rc, wp5_admin_status_str(st));
+                build_err_from_rc(out, id_raw, id_len, rc,
+                                  admin_err_message(rc, st, "I2C stream read or CRC verification failed"));
             } else {
                 char *b64 = NULL;
                 size_t b64_len = 0;
@@ -896,7 +910,8 @@ int wp5d_api_dispatch_line(const char *line, size_t len, const Wp5dAuthConfig *a
             uint8_t st = ADMIN_STATUS_UNKNOWN;
             int rc = wp5_delete_schedule(dev, fname, &st);
             if (rc != 0) {
-                build_err_from_rc(out, id_raw, id_len, rc, wp5_admin_status_str(st));
+                build_err_from_rc(out, id_raw, id_len, rc,
+                                  admin_err_message(rc, st, "Failed to delete schedule file"));
             } else {
                 begin_ok(out, id_raw, id_len);
                 wp5_json_append_cstr(out, "{\"deleted\":"); wp5_json_append_str(out, fname);
@@ -909,7 +924,8 @@ int wp5d_api_dispatch_line(const char *line, size_t len, const Wp5dAuthConfig *a
         uint8_t st = ADMIN_STATUS_UNKNOWN;
         int rc = wp5_exec_admin_op(dev, "purge_script", &st);
         if (rc != 0) {
-            build_err_from_rc(out, id_raw, id_len, rc, wp5_admin_status_str(st));
+            build_err_from_rc(out, id_raw, id_len, rc,
+                              admin_err_message(rc, st, "Failed to purge schedule"));
         } else {
             rt->has_cached_status = false;
             begin_ok(out, id_raw, id_len); wp5_json_append_cstr(out, "{\"purged\":true}"); end_ok(out);
@@ -922,7 +938,8 @@ int wp5d_api_dispatch_line(const char *line, size_t len, const Wp5dAuthConfig *a
             uint8_t st = ADMIN_STATUS_UNKNOWN;
             int rc = wp5_exec_admin_op(dev, op, &st);
             if (rc != 0) {
-                build_err_from_rc(out, id_raw, id_len, rc, wp5_admin_status_str(st));
+                build_err_from_rc(out, id_raw, id_len, rc,
+                                  admin_err_message(rc, st, "Failed to execute admin command"));
             } else {
                 rt->has_cached_status = false;
                 begin_ok(out, id_raw, id_len);

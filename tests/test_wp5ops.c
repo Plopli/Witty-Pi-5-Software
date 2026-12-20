@@ -186,6 +186,15 @@ static void test_file_and_admin_ops(const char *lock_path) {
     assert(dl_len == strlen(log_data) && memcmp(dl, log_data, dl_len) == 0);
     free(dl);
 
+    /* Mid-stream download corruption must fail with -EIO and reset status away from OK */
+    m.glitch_read_reg = I2C_ADMIN_DOWNLOAD;
+    m.glitch_read_count = 1;
+    m.glitch_read_value = 0xFF;
+    status = ADMIN_STATUS_OK;
+    assert(wp5_download_remote_buffer(-1, DIRECTORY_LOG, "WittyPi5.log", &dl, &dl_len, 4096, &status) == -EIO);
+    assert(status == ADMIN_STATUS_UNKNOWN);
+    m.glitch_read_count = 0;
+
     mock_wp5_uninstall();
 }
 

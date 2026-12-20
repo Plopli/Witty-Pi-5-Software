@@ -857,6 +857,9 @@ int wp5_download_remote_buffer(int dev, uint8_t dir, const char *filename,
     }
 
 done:
+    if (rc != 0 && status == ADMIN_STATUS_OK) {
+        status = ADMIN_STATUS_UNKNOWN;
+    }
     if (admin_status_out) *admin_status_out = status;
     unlock_file(lock_fd);
     if (need_close) {

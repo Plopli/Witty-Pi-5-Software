@@ -262,6 +262,16 @@ static void test_full_rpc_lifecycle(const char *sock_path, const char *pid_path,
     assert(dl_len == strlen(log_data) && memcmp(dl, log_data, dl_len) == 0);
     free(dl);
 
+    /* Mid-stream corruption during log.download returns EIO with descriptive non-"OK" message */
+    m.glitch_read_reg = I2C_ADMIN_DOWNLOAD;
+    m.glitch_read_count = 1;
+    m.glitch_read_value = 0xFF;
+    assert(wp5rpc_download_log(sock_path, NULL, &dl, &dl_len, &err) == -EIO);
+    assert(strcmp(err.code, "EIO") == 0);
+    assert(strcmp(err.message, "OK") != 0);
+    assert(strstr(err.message, "CRC") != NULL);
+    m.glitch_read_count = 0;
+
     assert(wp5rpc_exec_admin(sock_path, "sync_conf", &err) == 0);
 
     /* 5. Robustness: concurrent clients, malformed JSON, unknown method, oversized line, abrupt EOF */
