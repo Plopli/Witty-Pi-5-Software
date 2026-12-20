@@ -816,6 +816,65 @@ static void test_lock_cohesion(const char *lock_path) {
     mock_wp5_uninstall();
 }
 
+static void test_ext_caps_and_burst_write(const char *lock_path) {
+    MockWp5 m;
+    mock_wp5_init(&m);
+    m.lock_file_path = lock_path;
+    mock_wp5_install(&m);
+
+    uint8_t caps = 0xFF, bmax = 0xFF;
+
+    /* Extended firmware (0xA5 / 0x07 / 32) */
+    assert(wp5_probe_ext_caps(-1, &caps, &bmax) == 0);
+    assert(caps == (WP5_CAP_LOG_EXT | WP5_CAP_TRANSFER_EXT | WP5_CAP_TELEMETRY_EXT));
+    assert(bmax == WP5_UPLOAD_BURST_MAX);
+
+    /* Burst max clamped to 32 if firmware reports higher */
+    m.ext_burst_max = 64;
+    assert(wp5_probe_ext_caps(-1, &caps, &bmax) == 0);
+    assert(bmax == WP5_UPLOAD_BURST_MAX);
+    m.ext_burst_max = WP5_UPLOAD_BURST_MAX;
+
+    /* Partial caps without TRANSFER_EXT leaves burst_max = 0 */
+    m.ext_caps = WP5_CAP_LOG_EXT;
+    assert(wp5_probe_ext_caps(-1, &caps, &bmax) == 0);
+    assert(caps == WP5_CAP_LOG_EXT && bmax == 0);
+    m.ext_caps = WP5_CAP_LOG_EXT | WP5_CAP_TRANSFER_EXT | WP5_CAP_TELEMETRY_EXT;
+
+    /* Stock v1.8 (0x00 and 0xFF) returns 0 with caps=0, bmax=0 */
+    mock_wp5_set_stock_v18(&m);
+    assert(wp5_probe_ext_caps(-1, &caps, &bmax) == 0);
+    assert(caps == 0 && bmax == 0);
+    m.ext_magic = 0xFF;
+    assert(wp5_probe_ext_caps(-1, &caps, &bmax) == 0);
+    assert(caps == 0 && bmax == 0);
+
+    /* Persistent read NACK returns -EIO */
+    m.ext_magic = WP5_EXT_MAGIC;
+    m.read_nack_count = 1000;
+    assert(wp5_probe_ext_caps(-1, &caps, &bmax) == -EIO);
+    m.read_nack_count = 0;
+
+    /* Burst upload helper: invalid lengths rejected */
+    const uint8_t payload[] = "<a|bc|00>";
+    uint8_t too_big[WP5_UPLOAD_BURST_MAX + 1];
+    memset(too_big, 'x', sizeof(too_big));
+    assert(i2c_write_upload_burst(-1, NULL, 4) == -EINVAL);
+    assert(i2c_write_upload_burst(-1, payload, 0) == -EINVAL);
+    assert(i2c_write_upload_burst(-1, too_big, sizeof(too_big)) == -EINVAL);
+
+    /* Burst upload succeeds and retries transient NACK */
+    m.ext_caps = WP5_CAP_LOG_EXT | WP5_CAP_TRANSFER_EXT | WP5_CAP_TELEMETRY_EXT;
+    m.ext_burst_max = WP5_UPLOAD_BURST_MAX;
+    m.write_nack_count = 2;
+    assert(i2c_write_upload_burst(-1, payload, (uint8_t)strlen((const char *)payload)) == 0);
+    assert(m.burst_writes == 1);
+    assert(m.upload_len == strlen((const char *)payload));
+    assert(memcmp(m.upload_buf, payload, m.upload_len) == 0);
+
+    mock_wp5_uninstall();
+}
+
 int main(void) {
     char lock_path[64];
     make_temp_lock_path(lock_path, sizeof(lock_path));
@@ -827,6 +886,7 @@ int main(void) {
     test_rtc_and_dst_sync(lock_path);
     test_admin_and_streams(lock_path);
     test_lock_cohesion(lock_path);
+    test_ext_caps_and_burst_write(lock_path);
 
     unlink(lock_path);
     puts("All wp5lib unit and characterization tests passed");

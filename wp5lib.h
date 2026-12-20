@@ -108,6 +108,8 @@
 
 #define I2C_CONF_VIN_HOT_STANDBY    55  // [0x37] HAT+ only: keep VIN DC/DC enabled in VUSB-first mode; ignored by Mini
 #define I2C_CONF_VOLTAGE_CONFIRM_COUNT 56  // [0x38] Additional confirmation reads, 0..5 (v1.8+)
+#define I2C_CONF_LOW_VOLTAGE_DEBOUNCE  57  // [0x39] Consecutive 1 s low-voltage polls before shutdown (0..60, ext)
+#define I2C_CONF_EARLY_POWER_CUT       58  // [0x3A] Early power cut when GP11 drops low in STATE_STOPPING (0..1, ext)
 
 #define I2C_CONF_LAST               63  // ------
 #define I2C_ADMIN_FIRST             64  // ------
@@ -124,7 +126,27 @@
                                                  
 #define I2C_ADMIN_SHUTDOWN          71  // [0x47] Register for shutdown request
 
+#define I2C_EXT_MAGIC               72  // [0x48] RO extended protocol magic (0xA5)
+#define I2C_EXT_CAPS                73  // [0x49] RO extended protocol capability bitmask
+#define I2C_EXT_PARAM               74  // [0x4A] RW extended protocol parameter (default 0)
+#define I2C_EXT_STATUS_FLAGS        75  // [0x4B] RO extended status flags
+#define I2C_EXT_FAILOVER_COUNT      76  // [0x4C] RO saturating VUSB<->VIN failover count
+#define I2C_EXT_WATCHDOG_RESETS     77  // [0x4D] RO saturating missed-heartbeat reset count
+#define I2C_EXT_BURST_MAX           78  // [0x4E] RO max burst upload payload length (32)
+#define I2C_ADMIN_UPLOAD_BURST      79  // [0x4F] WO length-prefixed burst upload [0x4F, len, b0..b_{len-1}]
+
 #define I2C_ADMIN_LAST              79  // ------
+
+#define WP5_EXT_MAGIC               0xA5u
+#define WP5_CAP_LOG_EXT             0x01u
+#define WP5_CAP_TRANSFER_EXT        0x02u
+#define WP5_CAP_TELEMETRY_EXT       0x04u
+#define WP5_UPLOAD_BURST_MAX        32u
+
+#define WP5_EXT_FLAG_RPI_3V3         0x01u
+#define WP5_EXT_FLAG_HW_WDT_REBOOT   0x02u
+#define WP5_EXT_FLAG_VIN_RECOVERABLE 0x04u
+#define WP5_EXT_FLAG_USB_MSC_MOUNTED 0x08u
 
 
 /*
@@ -181,6 +203,10 @@
 #define I2C_ADMIN_PWD_CMD_FILE_DOWNLOAD             0xA456
 #define I2C_ADMIN_PWD_CMD_FILE_DELETE               0xA557
 #define I2C_ADMIN_PWD_CMD_FILE_DOWNLOAD_NEXT        0xA560
+#define I2C_ADMIN_PWD_CMD_LOG_RAM_SNAPSHOT          0xA661
+#define I2C_ADMIN_PWD_CMD_LOG_TAIL                  0xA762
+#define I2C_ADMIN_PWD_CMD_LOG_TRUNCATE              0xA863
+#define I2C_ADMIN_PWD_CMD_DOWNLOAD_RESEND           0xA964
 
 #define ADMIN_STATUS_OK                             0x00
 #define ADMIN_STATUS_FILE_NOT_FOUND                 0x01
@@ -720,6 +746,17 @@ int i2c_get_once(int i2c_dev, uint8_t index);
 int lock_file(void);
 void unlock_file(int lock_fd);
 
+/**
+ * Probe extended firmware protocol capabilities (0x48 magic, 0x49 caps, 0x4E burst max).
+ * On stock v1.8 firmware (magic != 0xA5), returns 0 with caps_out=0 and burst_max_out=0.
+ */
+int wp5_probe_ext_caps(int i2c_dev, uint8_t *caps_out, uint8_t *burst_max_out);
+
+/**
+ * Write a length-prefixed burst chunk (1..WP5_UPLOAD_BURST_MAX bytes) to I2C_ADMIN_UPLOAD_BURST (0x4F).
+ */
+int i2c_write_upload_burst(int i2c_dev, const uint8_t *data, uint8_t len);
+
 
 /**
  * Optional test-injection hooks for host-side unit testing without
@@ -737,6 +774,7 @@ typedef struct {
     void (*sleep_us)(void *ctx, unsigned int usec);
     time_t (*wall_time)(void *ctx);
     bool (*set_system_clock)(void *ctx, time_t instant);
+    int (*i2c_write_block)(void *ctx, int dev, uint8_t reg, const uint8_t *buf, size_t len);
 } Wp5TestHooks;
 
 void wp5_set_test_hooks(const Wp5TestHooks *hooks);

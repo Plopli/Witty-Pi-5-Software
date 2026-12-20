@@ -180,6 +180,46 @@ static bool i2c_write_register_unlocked(
 }
 
 
+static bool i2c_write_block_unlocked(
+    int i2c_dev,
+    uint8_t reg,
+    const uint8_t *buf,
+    size_t len
+) {
+    if (len > 1 + WP5_UPLOAD_BURST_MAX) {
+        errno = EINVAL;
+        return false;
+    }
+    if (g_test_hooks_active && g_test_hooks.i2c_write_block != NULL) {
+        int rc = g_test_hooks.i2c_write_block(g_test_hooks.ctx, i2c_dev, reg, buf, len);
+        if (rc != 0) {
+            errno = (rc < 0) ? -rc : EREMOTEIO;
+            return false;
+        }
+        return true;
+    }
+
+    uint8_t wire[1 + 1 + WP5_UPLOAD_BURST_MAX];
+    wire[0] = reg;
+    if (len > 0 && buf != NULL) {
+        memcpy(wire + 1, buf, len);
+    }
+
+    struct i2c_msg msg;
+    struct i2c_rdwr_ioctl_data msgs_data;
+
+    msg.addr = I2C_SLAVE_ADDR;
+    msg.flags = 0;
+    msg.len = (uint16_t)(1 + len);
+    msg.buf = wire;
+
+    msgs_data.msgs = &msg;
+    msgs_data.nmsgs = 1;
+
+    return ioctl(i2c_dev, I2C_RDWR, &msgs_data) >= 0;
+}
+
+
 /**
  * Set log mode
  *
@@ -366,7 +406,8 @@ int open_i2c_device(void) {
         if (g_test_hooks.open_i2c != NULL) {
             return g_test_hooks.open_i2c(g_test_hooks.ctx);
         }
-        if (g_test_hooks.i2c_read_reg != NULL || g_test_hooks.i2c_write_reg != NULL) {
+        if (g_test_hooks.i2c_read_reg != NULL || g_test_hooks.i2c_write_reg != NULL ||
+            g_test_hooks.i2c_write_block != NULL) {
             return WP5_DUMMY_TEST_I2C_FD;
         }
     }
@@ -2139,4 +2180,111 @@ int get_shutdown_reason(void) {
         return ACTION_REASON_UNKNOWN;
     }
     return (reg & 0x0F);
+}
+
+int wp5_probe_ext_caps(int i2c_dev, uint8_t *caps_out, uint8_t *burst_max_out) {
+    if (caps_out) *caps_out = 0;
+    if (burst_max_out) *burst_max_out = 0;
+
+    bool need_close = false;
+    if (i2c_dev < 0) {
+        i2c_dev = open_i2c_device();
+        if (i2c_dev < 0) {
+            return -EIO;
+        }
+        need_close = true;
+    }
+
+    int lock_fd = lock_file();
+    if (lock_fd < 0) {
+        if (need_close) close_i2c_device(i2c_dev);
+        return -EIO;
+    }
+
+    int rc = 0;
+    int magic = i2c_get(i2c_dev, I2C_EXT_MAGIC);
+    if (magic < 0) {
+        rc = -EIO;
+        goto done;
+    }
+    if ((uint8_t)magic != WP5_EXT_MAGIC) {
+        /* Stock unmodified v1.8 firmware */
+        goto done;
+    }
+
+    int caps = i2c_get(i2c_dev, I2C_EXT_CAPS);
+    if (caps < 0) {
+        rc = -EIO;
+        goto done;
+    }
+    if (caps_out) *caps_out = (uint8_t)caps;
+
+    if (((uint8_t)caps & WP5_CAP_TRANSFER_EXT) != 0 && burst_max_out != NULL) {
+        int bmax = i2c_get(i2c_dev, I2C_EXT_BURST_MAX);
+        if (bmax < 0) {
+            rc = -EIO;
+            goto done;
+        }
+        if (bmax > (int)WP5_UPLOAD_BURST_MAX) {
+            bmax = (int)WP5_UPLOAD_BURST_MAX;
+        }
+        *burst_max_out = (uint8_t)bmax;
+    }
+
+done:
+    unlock_file(lock_fd);
+    if (need_close) close_i2c_device(i2c_dev);
+    return rc;
+}
+
+int i2c_write_upload_burst(int i2c_dev, const uint8_t *data, uint8_t len) {
+    if (data == NULL || len == 0 || len > WP5_UPLOAD_BURST_MAX) {
+        return -EINVAL;
+    }
+
+    bool need_close = false;
+    if (i2c_dev < 0) {
+        i2c_dev = open_i2c_device();
+        if (i2c_dev < 0) {
+            return -EIO;
+        }
+        need_close = true;
+    }
+
+    uint8_t payload[1 + WP5_UPLOAD_BURST_MAX];
+    payload[0] = len;
+    memcpy(payload + 1, data, len);
+
+    int rc = -EIO;
+    uint64_t deadline_ms = monotonic_ms() + I2C_RETRY_TIMEOUT_MS;
+
+    while (true) {
+        int lock_fd = lock_file();
+        if (lock_fd < 0) {
+            rc = -EIO;
+            break;
+        }
+
+        bool ok = i2c_write_block_unlocked(i2c_dev, I2C_ADMIN_UPLOAD_BURST, payload, (size_t)1 + len);
+        int io_errno = ok ? 0 : errno;
+        unlock_file(lock_fd);
+
+        if (ok) {
+            rc = 0;
+            break;
+        }
+
+        if (io_errno != ENXIO && io_errno != EREMOTEIO) {
+            rc = io_errno ? -io_errno : -EIO;
+            break;
+        }
+        if (monotonic_ms() >= deadline_ms) {
+            rc = -EIO;
+            break;
+        }
+        wp5_sleep_us(I2C_RETRY_DELAY_US);
+    }
+
+    if (need_close) close_i2c_device(i2c_dev);
+    return rc;
 }

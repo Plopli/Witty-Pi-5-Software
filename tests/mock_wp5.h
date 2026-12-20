@@ -96,10 +96,31 @@ typedef struct {
     int active_dl_file_idx;
     size_t active_dl_offset;
     bool active_dl_eof_sent;
+    bool active_dl_is_ram;
+    size_t active_dl_chunk_start_offset;
+    bool active_dl_has_staged_chunk;
+    int active_dl_chunk_num;
     MockWp5File files[MOCK_WP5_MAX_FILES];
+
+    /* Extended protocol emulation (0x48..0x4F, 0xA661..0xA964) */
+    uint8_t ext_magic;
+    uint8_t ext_caps;
+    uint8_t ext_burst_max;
+    uint8_t ext_param;
+    uint8_t ext_status_flags;
+    uint8_t ext_failover_count;
+    uint8_t ext_watchdog_resets;
+    uint8_t ram_log[8192];
+    size_t ram_log_len;
+    unsigned int burst_writes;
+    unsigned int download_resend_count;
+    int fault_dl_chunk_index;
+    unsigned int fault_dl_remaining;
+    bool fault_dl_nack;
 } MockWp5;
 
 void mock_wp5_init(MockWp5 *m);
+void mock_wp5_set_stock_v18(MockWp5 *m);
 void mock_wp5_set_model(MockWp5 *m, uint8_t fw_id);
 void mock_wp5_set_fw_version(MockWp5 *m, uint8_t major, uint8_t minor);
 void mock_wp5_set_adc(MockWp5 *m, uint8_t msb_reg, uint16_t raw_mv_or_ma);

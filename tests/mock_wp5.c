@@ -329,6 +329,16 @@ static bool mock_read_reg(void *ctx, int i2c_dev, uint8_t reg, uint8_t *value, i
         return true;
     }
 
+    /* Extended protocol registers (0x48..0x4F) */
+    if (reg == I2C_EXT_MAGIC)          { *value = m->ext_magic; return true; }
+    if (reg == I2C_EXT_CAPS)           { *value = m->ext_caps; return true; }
+    if (reg == I2C_EXT_PARAM)          { *value = m->ext_param; return true; }
+    if (reg == I2C_EXT_STATUS_FLAGS)   { *value = m->ext_status_flags; return true; }
+    if (reg == I2C_EXT_FAILOVER_COUNT) { *value = m->ext_failover_count; return true; }
+    if (reg == I2C_EXT_WATCHDOG_RESETS){ *value = m->ext_watchdog_resets; return true; }
+    if (reg == I2C_EXT_BURST_MAX)      { *value = m->ext_burst_max; return true; }
+    if (reg == I2C_ADMIN_UPLOAD_BURST) { *value = 0x00; return true; }
+
     /* ADC coherent MSB-latches-LSB emulation (0x03..0x0A) */
     if (reg >= I2C_VUSB_MV_MSB && reg <= I2C_IOUT_MA_LSB) {
         int ch = (reg - I2C_VUSB_MV_MSB) / 2;
@@ -451,6 +461,15 @@ static bool mock_write_reg(void *ctx, int i2c_dev, uint8_t reg, uint8_t value, i
         return true;
     }
 
+    if (reg == I2C_EXT_PARAM) {
+        m->ext_param = value;
+        return true;
+    }
+    if (reg >= I2C_EXT_MAGIC && reg <= I2C_ADMIN_UPLOAD_BURST) {
+        /* Read-only extended registers and WO burst register ignore byte writes */
+        return true;
+    }
+
     if (reg == I2C_ADMIN_COMMAND) {
         uint16_t psw_cmd = (uint16_t)(((uint16_t)m->regs[I2C_ADMIN_PASSWORD] << 8) | value);
         m->regs[I2C_ADMIN_PASSWORD] = 0;
@@ -468,6 +487,48 @@ static bool mock_write_reg(void *ctx, int i2c_dev, uint8_t reg, uint8_t value, i
 
     m->regs[reg] = value;
     return true;
+}
+
+static int mock_write_block(void *ctx, int i2c_dev, uint8_t reg, const uint8_t *buf, size_t len) {
+    (void)i2c_dev;
+    MockWp5 *m = (MockWp5 *)ctx;
+
+    m->total_writes++;
+    if (reg < MOCK_WP5_REG_COUNT) {
+        m->reg_writes[reg]++;
+    }
+    if (m->on_io_hook != NULL) {
+        m->on_io_hook(m->hook_ctx, true, reg);
+    }
+    if (m->now_monotonic_us < m->nack_until_us) {
+        return -(m->nack_window_errno ? m->nack_window_errno : ENXIO);
+    }
+    if (m->write_nack_count > 0) {
+        m->write_nack_count--;
+        return -(m->write_nack_errno ? m->write_nack_errno : ENXIO);
+    }
+    if (reg != I2C_ADMIN_UPLOAD_BURST || m->ext_magic != WP5_EXT_MAGIC ||
+        (m->ext_caps & WP5_CAP_TRANSFER_EXT) == 0) {
+        return -EREMOTEIO;
+    }
+    if (!buf || len < 2) {
+        return -EINVAL;
+    }
+    uint8_t plen = buf[0];
+    if (plen == 0 || plen > m->ext_burst_max || len != (size_t)plen + 1) {
+        return -EINVAL;
+    }
+    m->burst_writes++;
+    for (uint8_t i = 0; i < plen; ++i) {
+        uint8_t b = buf[1 + i];
+        if (b == PACKET_BEGIN) {
+            m->upload_len = 0;
+        }
+        if (m->upload_len < MOCK_WP5_BUF_SIZE) {
+            m->upload_buf[m->upload_len++] = b;
+        }
+    }
+    return 0;
 }
 
 static uint64_t mock_monotonic_ms(void *ctx) {
@@ -517,6 +578,10 @@ void mock_wp5_init(MockWp5 *m) {
     m->glitch_read_reg = -1;
     m->active_dl_file_idx = -1;
     m->download_chunk_size = 64;
+    m->ext_magic = WP5_EXT_MAGIC;
+    m->ext_caps = WP5_CAP_LOG_EXT | WP5_CAP_TRANSFER_EXT | WP5_CAP_TELEMETRY_EXT;
+    m->ext_burst_max = WP5_UPLOAD_BURST_MAX;
+    m->fault_dl_chunk_index = -1;
     m->read_nack_errno = ENXIO;
     m->write_nack_errno = ENXIO;
     m->nack_window_errno = EREMOTEIO;
@@ -527,6 +592,12 @@ void mock_wp5_init(MockWp5 *m) {
 
 void mock_wp5_set_model(MockWp5 *m, uint8_t fw_id) {
     m->regs[I2C_FW_ID] = fw_id;
+}
+
+void mock_wp5_set_stock_v18(MockWp5 *m) {
+    m->ext_magic = 0x00;
+    m->ext_caps = 0x00;
+    m->ext_burst_max = 0x00;
 }
 
 void mock_wp5_set_fw_version(MockWp5 *m, uint8_t major, uint8_t minor) {
@@ -628,6 +699,7 @@ void mock_wp5_install(MockWp5 *m) {
         .ctx = m,
         .i2c_read_reg = mock_read_reg,
         .i2c_write_reg = mock_write_reg,
+        .i2c_write_block = mock_write_block,
         .lock_file_path = m->lock_file_path,
         .monotonic_ms = mock_monotonic_ms,
         .sleep_us = mock_sleep_us,
