@@ -321,3 +321,14 @@ wp5ctl dst set custom --offset 60 --begin 3:0:0:02:00 --end 10:0:0:03:00
 wp5ctl schedule upload ./night.wpi --activate
 wp5ctl log download -o ./WittyPi5.log
 ```
+
+---
+
+## 9. Interactive `wp5` RPC Mode & Emergency `--direct` Fallback (Phase 3C)
+
+As of Phase 3C, the interactive `wp5` menu routes all operations through `wp5rpc` by default:
+
+- **Default RPC mode:** connects to `WP5D_SOCKET` / `/run/wp5d/wp5d.sock` (or `--socket <path>`), does **not** take `/var/lock/wittypi5_app.lock`, and verifies connectivity via `daemon.ping`. If `wp5d` is unreachable, `wp5` exits non-zero with an actionable error instead of silently touching `/dev/i2c-1`.
+- **Write authorization:** mutating menu actions that fail with `EACCES` print a clear permission message (requiring `root` or `wittypi` group membership) and return to the menu safely.
+- **Emergency `--direct` mode:** `sudo wp5 --direct` bypasses `wp5d` and accesses `/dev/i2c-1` directly via `wp5lib`, acquiring `/var/lock/wittypi5_app.lock` (`0666`) and `/var/lock/wittypi5_i2c.lock`.
+- **Other flags:** `--debug`, `-h`/`--help`, `-V`/`--version`.
