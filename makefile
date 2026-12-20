@@ -51,8 +51,8 @@ debpkg: wp5d wp5
 	fi; \
 	$(DPKG) --build "$$STAGE_DIR" "$(DEB_FILE)"
 
-wp5: wp5.c wp5lib.o wp5dst.o
-	$(CC) $(CFLAGS) -o wp5 wp5.c wp5lib.o wp5dst.o
+wp5: wp5.c wp5lib.o wp5dst.o wp5ops.o wp5proto.o wp5rpc.o
+	$(CC) $(CFLAGS) -o wp5 wp5.c wp5lib.o wp5dst.o wp5ops.o wp5proto.o wp5rpc.o -lm
 
 wp5ctl: wp5ctl.c wp5rpc.o wp5proto.o wp5ops.o wp5lib.o wp5dst.o
 	$(CC) $(CFLAGS) -o wp5ctl wp5ctl.c wp5rpc.o wp5proto.o wp5ops.o wp5lib.o wp5dst.o -lm

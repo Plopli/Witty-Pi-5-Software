@@ -1,3 +1,4 @@
+#define _GNU_SOURCE
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdbool.h>
@@ -15,6 +16,9 @@
 #include <fcntl.h>
 
 #include "wp5lib.h"
+#include "wp5ops.h"
+#include "wp5proto.h"
+#include "wp5rpc.h"
 
 #define INPUT_MAX_LENGTH                32
 #define PATH_INPUT_MAX_LENGTH           256
@@ -51,11 +55,118 @@ bool running = true;
 
 int model = MODEL_UNKNOWN;
 
+static bool g_direct_mode = false;
+static const char *g_socket_path = NULL;
+static bool g_no_delay = false;
+static const char *g_app_lock_path = WP5_APP_LOCK_FILE;
+static int g_fw_major = 0;
+static int g_fw_minor = 0;
+static bool g_has_fw_version = false;
+static bool g_script_in_use_cached = false;
+static volatile sig_atomic_t g_stop_requested = 0;
 static int wp5_app_lock_fd = -1;
+
+void wp5_set_test_options(const char *app_lock_path, bool no_delay) {
+    g_app_lock_path = (app_lock_path && *app_lock_path) ? app_lock_path : WP5_APP_LOCK_FILE;
+    g_no_delay = no_delay;
+}
+
+static void wp5_ux_sleep(unsigned int seconds) {
+    if (!g_no_delay && seconds > 0) sleep(seconds);
+}
+
+static void wp5_ux_usleep(unsigned int usec) {
+    if (!g_no_delay && usec > 0) usleep(usec);
+}
+
+static void report_rpc_error(const char *action, const Wp5RpcError *err) {
+    if (err && strcmp(err->code, "EACCES") == 0) {
+        printf("  Permission denied: write operations require root or membership in the configured wp5d write group.\n");
+    } else if (err && err->code[0]) {
+        printf("  Failed to %s: [%s] %s\n", action, err->code, err->message);
+    } else {
+        printf("  Failed to %s.\n", action);
+    }
+}
+
+static int64_t wp5_json_get_i64(const char *obj, size_t len, const char *key, int64_t fallback) {
+    const char *v = NULL; size_t vl = 0; int64_t n = fallback;
+    if (obj && wp5_json_obj_get(obj, len, key, &v, &vl)) (void)wp5_json_parse_int64(v, vl, &n);
+    return n;
+}
+
+static double wp5_json_get_dbl(const char *obj, size_t len, const char *key, double fallback) {
+    const char *v = NULL; size_t vl = 0; double d = fallback;
+    if (obj && wp5_json_obj_get(obj, len, key, &v, &vl)) (void)wp5_json_parse_double(v, vl, &d);
+    return d;
+}
+
+static bool wp5_json_get_bool(const char *obj, size_t len, const char *key, bool fallback) {
+    const char *v = NULL; size_t vl = 0; bool b = fallback;
+    if (obj && wp5_json_obj_get(obj, len, key, &v, &vl)) (void)wp5_json_parse_bool(v, vl, &b);
+    return b;
+}
+
+static void wp5_parse_fw_str(const char *fw_str) {
+    int maj = 0, min = 0;
+    if (fw_str && sscanf(fw_str, "%d.%d", &maj, &min) == 2) {
+        g_fw_major = maj;
+        g_fw_minor = min;
+        g_has_fw_version = true;
+    }
+}
+
+static bool wp5_get_cfg_int_rpc(const char *key, int *out, bool show_err) {
+    char *res = NULL;
+    Wp5RpcError err;
+    if (wp5rpc_get_config(g_socket_path, key, &res, &err) != 0) {
+        if (show_err) report_rpc_error("read configuration", &err);
+        return false;
+    }
+    const char *v = NULL; size_t vl = 0; int64_t n = 0;
+    bool ok = wp5_json_obj_get(res, strlen(res), "value", &v, &vl) && wp5_json_parse_int64(v, vl, &n);
+    free(res);
+    if (ok && out) *out = (int)n;
+    return ok;
+}
+
+static bool wp5_get_cfg_float_rpc(const char *key, float *out, bool show_err) {
+    char *res = NULL;
+    Wp5RpcError err;
+    if (wp5rpc_get_config(g_socket_path, key, &res, &err) != 0) {
+        if (show_err) report_rpc_error("read configuration", &err);
+        return false;
+    }
+    const char *v = NULL; size_t vl = 0; double d = 0.0;
+    bool ok = wp5_json_obj_get(res, strlen(res), "value", &v, &vl) && wp5_json_parse_double(v, vl, &d);
+    free(res);
+    if (ok && out) *out = (float)d;
+    return ok;
+}
+
+static bool wp5_set_cfg_int_rpc(const char *key, int val) {
+    Wp5ConfigValue cv = {.type = WP5_CFG_INT, .int_val = val};
+    Wp5RpcError err;
+    if (wp5rpc_set_config(g_socket_path, key, &cv, &err) != 0) {
+        report_rpc_error("update configuration", &err);
+        return false;
+    }
+    return true;
+}
+
+static bool wp5_set_cfg_float_rpc(const char *key, float val) {
+    Wp5ConfigValue cv = {.type = WP5_CFG_FLOAT, .float_val = val};
+    Wp5RpcError err;
+    if (wp5rpc_set_config(g_socket_path, key, &cv, &err) != 0) {
+        report_rpc_error("update configuration", &err);
+        return false;
+    }
+    return true;
+}
 
 static bool acquire_wp5_app_lock(void) {
     mode_t old_umask = umask(0);
-    wp5_app_lock_fd = open(WP5_APP_LOCK_FILE, O_CREAT | O_RDWR, 0666);
+    wp5_app_lock_fd = open(g_app_lock_path, O_CREAT | O_RDWR, 0666);
     umask(old_umask);
     if (wp5_app_lock_fd < 0) {
         return false;
@@ -80,16 +191,12 @@ static void release_wp5_app_lock(void) {
 
 
 /**
- * Signal handler
+ * Signal handler (async-signal-safe)
  */
-void handle_signal(int signum) {
+static void handle_signal(int signum) {
     (void)signum;
-    
+    g_stop_requested = 1;
     running = false;
-    
-    printf("\nExit now.\n");
-    
-    exit(0);
 }
 
 
@@ -99,11 +206,16 @@ void handle_signal(int signum) {
  * @return the charactor from user input
  */
 char input_charactor(void) {
-	char input_char;
-    int c;
-    input_char = getchar();
-    while ((c = getchar()) != '\n' && c != EOF);
-    return input_char;
+    int ch = getchar();
+    if (ch == EOF) {
+        running = false;
+        return '\0';
+    }
+    int c = ch;
+    while (c != '\n' && c != EOF) {
+        c = getchar();
+    }
+    return (char)ch;
 }
 
 
@@ -114,7 +226,7 @@ char input_charactor(void) {
  * @param indent The indent for printf
  * @return true if user confirm, false otherwise
  */
-bool user_confirm(char * msg, int indent) {
+bool user_confirm(const char *msg, int indent) {
 	for (int i = 0; i < indent; i ++) printf(" ");
     printf("%s\n", msg);
 	for (int i = 0; i < indent; i ++) printf(" ");
@@ -139,27 +251,31 @@ bool user_confirm(char * msg, int indent) {
  * @return false if user input is empty, otherwise true
  */
 bool input_number(int min, int max, int *value, bool *valid, int indent) {
-	char input[INPUT_MAX_LENGTH];
-    if (fgets(input, sizeof(input), stdin) != NULL) {
-        char *newline = strchr(input, '\n');
-        if (newline != NULL) {
-            *newline = '\0';
-        } else {
-            int c;
-            while ((c = getchar()) != '\n' && c != EOF);
-        }
+	char input[INPUT_MAX_LENGTH] = {0};
+    if (fgets(input, sizeof(input), stdin) == NULL) {
+        running = false;
+        if (valid) *valid = false;
+        return false;
+    }
+    char *newline = strchr(input, '\n');
+    if (newline != NULL) {
+        *newline = '\0';
+    } else {
+        int c;
+        while ((c = getchar()) != '\n' && c != EOF);
     }
 	if (input[0] == '\0') {
 		return false;	// Empty input
 	}
-    char *end;
+    char *end = NULL;
     if (valid) *valid = true;
-    if (value) *value = strtol(input, &end, 10);
+    long parsed = strtol(input, &end, 10);
+    if (value) *value = (int)parsed;
     if (*end != '\0') {
         if (valid) *valid = false;
 		for (int i = 0; i < indent; i ++) printf(" ");
         printf("Please input a number.\n");
-    } else if (!value || *value < min || *value > max) {
+    } else if (!value || parsed < min || parsed > max) {
         if (valid) *valid = false;
 		for (int i = 0; i < indent; i ++) printf(" ");
         printf("Please enter a number between %d and %d.\n", min, max);
@@ -178,10 +294,10 @@ bool input_number(int min, int max, int *value, bool *valid, int indent) {
  * @param indent The indent for printf
  * @return true if user input is valid, otherwise false
  */
-bool request_input_number(char * msg, int min, int max, int *value, int indent) {
+bool request_input_number(const char *msg, int min, int max, int *value, int indent) {
 	for (int i = 0; i < indent; i ++) printf(" ");
-	printf(msg);
-	bool valid;
+	fputs(msg, stdout);
+	bool valid = false;
 	bool has_data = input_number(min, max, value, &valid, indent);
 	if (!has_data) {
 		printf("\n");
@@ -248,6 +364,17 @@ static bool read_startup_state(ScheduledTimeState *state) {
         return false;
     }
     memset(state, 0, sizeof(*state));
+    if (!g_direct_mode) {
+        Wp5AlarmState su = {0}, sd = {0};
+        Wp5RpcError err;
+        if (wp5rpc_get_alarms(g_socket_path, &su, &sd, &err) != 0) return false;
+        state->valid = su.valid;
+        state->date = su.day;
+        state->hour = su.hour;
+        state->minute = su.minute;
+        state->second = su.second;
+        return true;
+    }
     state->valid = get_startup_time(&state->date, &state->hour, &state->minute, &state->second);
     return true;
 }
@@ -258,6 +385,17 @@ static bool read_shutdown_state(ScheduledTimeState *state) {
         return false;
     }
     memset(state, 0, sizeof(*state));
+    if (!g_direct_mode) {
+        Wp5AlarmState su = {0}, sd = {0};
+        Wp5RpcError err;
+        if (wp5rpc_get_alarms(g_socket_path, &su, &sd, &err) != 0) return false;
+        state->valid = sd.valid;
+        state->date = sd.day;
+        state->hour = sd.hour;
+        state->minute = sd.minute;
+        state->second = sd.second;
+        return true;
+    }
     state->valid = get_shutdown_time(&state->date, &state->hour, &state->minute, &state->second);
     return true;
 }
@@ -303,6 +441,32 @@ static void print_scheduled_time_line(const char *label, const ScheduledTimeStat
 
 
 static bool run_admin_command_expect_ok(uint16_t psw_cmd, const char *action_name) {
+    if (!g_direct_mode) {
+        const char *op = NULL;
+        switch (psw_cmd) {
+            case I2C_ADMIN_PWD_CMD_PRINT_PRODUCT_INFO:   op = "print_product_info"; break;
+            case I2C_ADMIN_PWD_CMD_FORMAT_DISK:          op = "format_disk"; break;
+            case I2C_ADMIN_PWD_CMD_RESET_RTC:            op = "reset_rtc"; break;
+            case I2C_ADMIN_PWD_CMD_ENABLE_ID_EEPROM_WP:  op = "eeprom_wp_on"; break;
+            case I2C_ADMIN_PWD_CMD_DISABLE_ID_EEPROM_WP: op = "eeprom_wp_off"; break;
+            case I2C_ADMIN_PWD_CMD_SYNC_CONF:            op = "sync_conf"; break;
+            case I2C_ADMIN_PWD_CMD_SAVE_LOG:             op = "save_log"; break;
+            case I2C_ADMIN_PWD_CMD_LOAD_SCRIPT:          op = "load_script"; break;
+            case I2C_ADMIN_PWD_CMD_PURGE_SCRIPT:         op = "purge_script"; break;
+            case I2C_ADMIN_PWD_CMD_RESET_CONF:           op = "reset_conf"; break;
+            default: break;
+        }
+        if (!op) {
+            printf("  Failed to %s: unsupported admin command.\n", action_name);
+            return false;
+        }
+        Wp5RpcError err;
+        if (wp5rpc_exec_admin(g_socket_path, op, &err) != 0) {
+            report_rpc_error(action_name, &err);
+            return false;
+        }
+        return true;
+    }
     uint8_t status = ADMIN_STATUS_UNKNOWN;
     if (!run_admin_command_wait(psw_cmd, &status)) {
         printf("  Failed to %s: no response from firmware.\n", action_name);
@@ -382,7 +546,11 @@ static bool wait_for_schedule_activation_result(bool before_in_use,
 static bool firmware_version_at_least(int required_major, int required_minor) {
     int major = 0;
     int minor = 0;
-    if (!get_firmware_version(&major, &minor)) {
+    if (!g_direct_mode) {
+        if (!g_has_fw_version) return false;
+        major = g_fw_major;
+        minor = g_fw_minor;
+    } else if (!get_firmware_version(&major, &minor)) {
         return false;
     }
     if (major > required_major) {
@@ -476,7 +644,11 @@ static int scan_local_schedule_files(char files[][MAX_FILENAME_LENGTH], int max_
             continue;
         }
 
-        snprintf(files[count], MAX_FILENAME_LENGTH, "%s", entry->d_name);
+        size_t nlen = strlen(entry->d_name);
+        if (nlen >= MAX_FILENAME_LENGTH) {
+            continue;
+        }
+        memcpy(files[count], entry->d_name, nlen + 1);
         count++;
         if (count >= max_files) {
             break;
@@ -641,6 +813,27 @@ static bool parse_file_list_packet(const uint8_t *packet, size_t packet_len, boo
 
 static bool get_remote_file_list(uint8_t dir, bool hide_in_use_script,
                                  char files[][MAX_FILENAME_LENGTH], int max_files, int *out_count) {
+    if (!g_direct_mode && dir == DIRECTORY_SCHEDULE) {
+        if (out_count) *out_count = 0;
+        char **names = NULL;
+        size_t n = 0;
+        Wp5RpcError err;
+        if (wp5rpc_list_schedules(g_socket_path, &names, &n, &err) != 0) {
+            report_rpc_error("list schedule files", &err);
+            return false;
+        }
+        int count = 0;
+        for (size_t i = 0; i < n && count < max_files; ++i) {
+            if (!hide_in_use_script || strncasecmp(names[i], IN_USE_SCRIPT_NAME, strlen(IN_USE_SCRIPT_NAME)) != 0) {
+                snprintf(files[count], MAX_FILENAME_LENGTH, "%s", names[i]);
+                count++;
+            }
+        }
+        wp5_free_string_list(names, n);
+        if (count > 1) qsort(files, (size_t)count, sizeof(files[0]), compare_names);
+        if (out_count) *out_count = count;
+        return true;
+    }
     uint8_t status = 0xFF;
     if (!i2c_set(-1, I2C_ADMIN_DIR, dir)) {
         return false;
@@ -873,6 +1066,32 @@ static bool download_remote_file(
     const char *remote_filename,
     const char *local_path
 ) {
+    if (!g_direct_mode) {
+        uint8_t *data = NULL;
+        size_t len = 0;
+        Wp5RpcError err;
+        int rc = (dir == DIRECTORY_LOG)
+                     ? wp5rpc_download_log(g_socket_path, remote_filename, &data, &len, &err)
+                     : wp5rpc_download_schedule(g_socket_path, remote_filename, &data, &len, &err);
+        if (rc != 0) {
+            report_rpc_error("download file", &err);
+            return false;
+        }
+        FILE *fp = fopen(local_path, "wb");
+        if (!fp) {
+            printf("  Failed to open %s for writing: %s\n", local_path, strerror(errno));
+            free(data);
+            return false;
+        }
+        bool ok = (len == 0) || (fwrite(data, 1, len, fp) == len);
+        if (fclose(fp) != 0) ok = false;
+        free(data);
+        if (!ok) {
+            printf("  Failed writing %s.\n", local_path);
+            remove(local_path);
+        }
+        return ok;
+    }
     uint8_t status = ADMIN_STATUS_UNKNOWN;
     bool start_ok =
         start_remote_download(dir, remote_filename, &status);
@@ -1163,6 +1382,15 @@ static bool upload_schedule_file(const char *local_filename) {
         }
     }
 
+    if (!g_direct_mode) {
+        Wp5RpcError err;
+        if (wp5rpc_upload_schedule(g_socket_path, local_filename, content, content_len, &err) != 0) {
+            report_rpc_error("upload schedule script", &err);
+            return false;
+        }
+        return true;
+    }
+
     uint8_t packet[1 + MAX_FILENAME_LENGTH + 1 + MAX_CHUNK_CONTENT + 1 + 2 + 1];
     size_t packet_len = 0;
     if (!pack_upload_packet(local_filename, content, content_len, packet, sizeof(packet), &packet_len)) {
@@ -1185,6 +1413,21 @@ static bool upload_schedule_file(const char *local_filename) {
 
 
 static bool activate_schedule_script_modern(const char *remote_filename) {
+    if (!g_direct_mode) {
+        Wp5RpcError err;
+        if (wp5rpc_activate_schedule(g_socket_path, remote_filename, &err) != 0) {
+            report_rpc_error("activate schedule script", &err);
+            return false;
+        }
+        ScheduledTimeState after_startup = {0};
+        ScheduledTimeState after_shutdown = {0};
+        read_startup_state(&after_startup);
+        read_shutdown_state(&after_shutdown);
+        g_script_in_use_cached = true;
+        print_scheduled_time_line("Scheduled startup", &after_startup);
+        print_scheduled_time_line("Scheduled shutdown", &after_shutdown);
+        return true;
+    }
     ScheduledTimeState before_startup = {0};
     ScheduledTimeState before_shutdown = {0};
     bool before_in_use = is_script_in_use();
@@ -1305,11 +1548,77 @@ static void download_log_file(void);
 /**
  * Display the information bar
  */
-void do_info_bar(void) {
+bool do_info_bar(void) {
+    if (!g_direct_mode) {
+        char *res = NULL;
+        Wp5RpcError err;
+        if (wp5rpc_get_status(g_socket_path, true, &res, &err) != 0) {
+            report_rpc_error("read device status", &err);
+            return false;
+        }
+        size_t rlen = strlen(res);
+        model = (int)wp5_json_get_i64(res, rlen, "model_id", MODEL_UNKNOWN);
+        if (model == MODEL_UNKNOWN) {
+            free(res);
+            printf("Can not detect Witty Pi, exiting...\n");
+            return false;
+        }
+        const char *fv = NULL; size_t fvl = 0; char *fw_str = NULL;
+        if (wp5_json_obj_get(res, rlen, "fw_version", &fv, &fvl) && wp5_json_parse_string(fv, fvl, &fw_str)) {
+            wp5_parse_fw_str(fw_str);
+            free(fw_str);
+        }
+        g_script_in_use_cached = wp5_json_get_bool(res, rlen, "script_in_use", false);
+
+        printf("--------------------------------------------------------------------------------\n");
+        if (g_has_fw_version) {
+            printf("  Model: %s (firmware v%d.%d)\n", wittypi_models[model], g_fw_major, g_fw_minor);
+        } else {
+            printf("  Model: %s\n", wittypi_models[model]);
+        }
+        float celsius = (float)wp5_json_get_dbl(res, rlen, "temperature_c", 0.0);
+        float fahrenheit = celsius_to_fahrenheit(celsius);
+        printf("  Temperature: %.3f°C / %.3f°F\n", celsius, fahrenheit);
+        int mode = (int)wp5_json_get_i64(res, rlen, "power_mode", -1);
+        if (mode == 0) {
+            printf("  V-USB: %.3fV", wp5_json_get_dbl(res, rlen, "vusb_v", 0.0));
+        } else if (mode == 1) {
+            printf("  V-IN: %.3fV", wp5_json_get_dbl(res, rlen, "vin_v", 0.0));
+        }
+        printf("   V-OUT: %.3fV", wp5_json_get_dbl(res, rlen, "vout_v", 0.0));
+        printf("   I-OUT: %.3fA\n", wp5_json_get_dbl(res, rlen, "iout_a", 0.0));
+
+        DateTime sys_dt;
+        if (get_system_time(&sys_dt)) {
+            printf("  SYS Time: %4d-%02d-%02d %02d:%02d:%02d\n", sys_dt.year, sys_dt.month, sys_dt.day, sys_dt.hour, sys_dt.min, sys_dt.sec);
+        }
+        const char *rtcv = NULL; size_t rtcvl = 0;
+        if (wp5_json_obj_get(res, rlen, "rtc_time", &rtcv, &rtcvl) && wp5_json_is_object(rtcv, rtcvl)) {
+            printf("  RTC Time: %4lld-%02lld-%02lld %02lld:%02lld:%02lld\n",
+                   (long long)wp5_json_get_i64(rtcv, rtcvl, "year", 0),
+                   (long long)wp5_json_get_i64(rtcv, rtcvl, "month", 0),
+                   (long long)wp5_json_get_i64(rtcv, rtcvl, "day", 0),
+                   (long long)wp5_json_get_i64(rtcv, rtcvl, "hour", 0),
+                   (long long)wp5_json_get_i64(rtcv, rtcvl, "minute", 0),
+                   (long long)wp5_json_get_i64(rtcv, rtcvl, "second", 0));
+        }
+        const char *dstv = NULL; size_t dstvl = 0;
+        if (wp5_json_obj_get(res, rlen, "dst", &dstv, &dstvl) && wp5_json_is_object(dstv, dstvl)) {
+            int off_min = (int)wp5_json_get_i64(dstv, dstvl, "offset_minutes", 0);
+            bool applied = wp5_json_get_bool(dstv, dstvl, "applied", false);
+            if (off_min > 0) {
+                printf("  DST: enabled (+%d min), %s\n", off_min, applied ? "DST active" : "standard time");
+            }
+        }
+        printf("--------------------------------------------------------------------------------\n");
+        free(res);
+        return true;
+    }
+
     model = get_wittypi_model();
     if (model == MODEL_UNKNOWN) {
         printf("Can not detect Witty Pi, exiting...\n");
-		exit(0);
+        return false;
     }
 
     printf("--------------------------------------------------------------------------------\n");
@@ -1352,6 +1661,7 @@ void do_info_bar(void) {
         }
     }
     printf("--------------------------------------------------------------------------------\n");
+    return true;
 }
 
 
@@ -1403,15 +1713,17 @@ static bool parse_time_string(const char *when, uint8_t *date, uint8_t *hour, ui
 void schedule_startup(void) {
     char input[INPUT_MAX_LENGTH];
     uint8_t date, hour, minute, second;
-    
-    if (get_startup_time(&date, &hour, &minute, &second)) {
-        printf("  Auto startup time is currently set to \"%02d %02d:%02d:%02d\"\n", date, hour, minute, second);
+    ScheduledTimeState st = {0};
+
+    if (read_startup_state(&st) && st.valid) {
+        printf("  Auto startup time is currently set to \"%02d %02d:%02d:%02d\"\n", st.date, st.hour, st.minute, st.second);
     } else {
         printf("  Auto startup time is not set yet.\n");
     }
     
     printf("  When do you want your Raspberry Pi to auto startup? (dd HH:MM:SS) ");
     if (fgets(input, sizeof(input), stdin) == NULL) {
+        running = false;
         printf("  Error reading input.\n");
         return;
     }
@@ -1439,12 +1751,17 @@ void schedule_startup(void) {
         return;
     }
     
-	// TODO: check if RTC and system time is synchronized
-
 	printf("  Setting startup time to \"%s\"\n", input);
-	set_startup_time(date, hour, minute, second);
+	if (!g_direct_mode) {
+        Wp5RpcError err;
+        if (wp5rpc_set_alarm(g_socket_path, "startup", date, hour, minute, second, &err) != 0) {
+            report_rpc_error("set startup time", &err);
+            return;
+        }
+    } else {
+        set_startup_time(date, hour, minute, second);
+    }
 	printf("  Done :-)\n");
-    
 }
 
 
@@ -1454,15 +1771,17 @@ void schedule_startup(void) {
 void schedule_shutdown(void) {
     char input[INPUT_MAX_LENGTH];
     uint8_t date, hour, minute, second;
-    
-    if (get_shutdown_time(&date, &hour, &minute, &second)) {
-        printf("  Auto shutdown time is currently set to \"%02d %02d:%02d:%02d\"\n", date, hour, minute, second);
+    ScheduledTimeState st = {0};
+
+    if (read_shutdown_state(&st) && st.valid) {
+        printf("  Auto shutdown time is currently set to \"%02d %02d:%02d:%02d\"\n", st.date, st.hour, st.minute, st.second);
     } else {
         printf("  Auto shutdown time is not set yet.\n");
     }
     
     printf("  When do you want your Raspberry Pi to auto shutdown? (dd HH:MM:SS) ");
     if (fgets(input, sizeof(input), stdin) == NULL) {
+        running = false;
         printf("  Error reading input.\n");
         return;
     }
@@ -1490,10 +1809,16 @@ void schedule_shutdown(void) {
         return;
     }
 	
-	// TODO: check if RTC and system time is synchronized
-    
 	printf("  Setting shutdown time to \"%s\"\n", input);
-	set_shutdown_time(date, hour, minute, second);
+	if (!g_direct_mode) {
+        Wp5RpcError err;
+        if (wp5rpc_set_alarm(g_socket_path, "shutdown", date, hour, minute, second, &err) != 0) {
+            report_rpc_error("set shutdown time", &err);
+            return;
+        }
+    } else {
+        set_shutdown_time(date, hour, minute, second);
+    }
 	printf("  Done :-)\n");
 }
 
@@ -1649,6 +1974,16 @@ static void delete_schedule_script(void) {
         return;
     }
 
+    if (!g_direct_mode) {
+        Wp5RpcError err;
+        if (wp5rpc_delete_schedule(g_socket_path, filename, &err) != 0) {
+            report_rpc_error("delete schedule script", &err);
+            return;
+        }
+        printf("  Deleted %s from Witty Pi.\n", filename);
+        return;
+    }
+
     uint8_t packet[MAX_FILENAME_LENGTH + 8];
     size_t packet_len = 0;
     if (!pack_filename_hex(filename, packet, sizeof(packet), &packet_len)) {
@@ -1745,7 +2080,12 @@ static void download_log_file(void) {
  */
 void configure_low_voltage_threshold(void) {
     char input[INPUT_MAX_LENGTH];
-    float threshold = get_low_voltage_threshold();
+    float threshold = -1.0f;
+    if (!g_direct_mode) {
+        (void)wp5_get_cfg_float_rpc("low_voltage_threshold", &threshold, false);
+    } else {
+        threshold = get_low_voltage_threshold();
+    }
 	if (threshold >= 0) {
 		printf("  Low voltage threshold is currently set to %.1fV\n", threshold);
 	}
@@ -1753,52 +2093,58 @@ void configure_low_voltage_threshold(void) {
     if (model == MODEL_WITTYPI_5_L3V7) {	// Witty Pi 5 L3V7
         printf("  Input new low voltage (3.0~4.2, value in volts, 0=Disabled): ");
         if (fgets(input, sizeof(input), stdin) == NULL) {
+            running = false;
             printf("  Error reading input.\n");
             return;
         }
         threshold = atof(input);
         if (threshold >= 3.0 && threshold <= 4.2) {
-            if (set_low_voltage_threshold(threshold)) {
+            bool ok = !g_direct_mode ? wp5_set_cfg_float_rpc("low_voltage_threshold", threshold) : set_low_voltage_threshold(threshold);
+            if (ok) {
 				printf("  Low voltage threshold is set to %.1fV\n", threshold);
-                sleep(2);
-            } else {
+                wp5_ux_sleep(2);
+            } else if (g_direct_mode) {
                 printf("  Failed to set low voltage threshold.\n");
             }
         } else if (threshold == 0.0) {
-            if (set_low_voltage_threshold(threshold)) {
+            bool ok = !g_direct_mode ? wp5_set_cfg_float_rpc("low_voltage_threshold", 0.0f) : set_low_voltage_threshold(threshold);
+            if (ok) {
                 printf("  Disabled low voltage threshold!\n");
-                sleep(2);
-            } else {
+                wp5_ux_sleep(2);
+            } else if (g_direct_mode) {
                 printf("  Failed to disable low voltage threshold.\n");
             }
         } else {
             printf("  Please input from 3.0 to 4.2 ...\n");
-            sleep(2);
+            wp5_ux_sleep(2);
         }
     } else {	// Other Witty Pi models
         printf("  Input new low voltage (2.0~25.0, value in volts, 0=Disabled): ");
         if (fgets(input, sizeof(input), stdin) == NULL) {
+            running = false;
             printf("  Error reading input.\n");
             return;
         }
         threshold = atof(input);
         if (threshold >= 2.0 && threshold <= 25.0) {
-            if (set_low_voltage_threshold(threshold)) {
+            bool ok = !g_direct_mode ? wp5_set_cfg_float_rpc("low_voltage_threshold", threshold) : set_low_voltage_threshold(threshold);
+            if (ok) {
                 printf("  Low voltage threshold is set to %.1fV\n", threshold);
-                sleep(2);
-            } else {
+                wp5_ux_sleep(2);
+            } else if (g_direct_mode) {
                 printf("  Failed to set low voltage threshold.\n");
             }
         } else if (threshold < 0.01f && threshold > -0.01f) {
-            if (set_low_voltage_threshold(0.0f)) {
+            bool ok = !g_direct_mode ? wp5_set_cfg_float_rpc("low_voltage_threshold", 0.0f) : set_low_voltage_threshold(0.0f);
+            if (ok) {
                 printf("  Disabled low voltage threshold!\n");
-                sleep(2);
-            } else {
+                wp5_ux_sleep(2);
+            } else if (g_direct_mode) {
                 printf("  Failed to disable low voltage threshold.\n");
             }
         } else {
             printf("Please input from 2.0 to 25.0 ...\n");
-            sleep(2);
+            wp5_ux_sleep(2);
         }
     }
 }
@@ -1809,7 +2155,12 @@ void configure_low_voltage_threshold(void) {
  */
 void configure_recovery_voltage_threshold(void) {
 	char input[INPUT_MAX_LENGTH];
-    float threshold = get_recovery_voltage_threshold();
+    float threshold = -1.0f;
+    if (!g_direct_mode) {
+        (void)wp5_get_cfg_float_rpc("recovery_voltage_threshold", &threshold, false);
+    } else {
+        threshold = get_recovery_voltage_threshold();
+    }
 	if (threshold >= 0) {
 		printf("  Recovery voltage threshold is currently set to %.1fV\n", threshold);
 	}
@@ -1817,22 +2168,25 @@ void configure_recovery_voltage_threshold(void) {
     if (model == MODEL_WITTYPI_5_L3V7) {	// Witty Pi 5 L3V7
         printf("  Turn on RPi when USB 5V is connected (0=No, 1=Yes): ");
         if (fgets(input, sizeof(input), stdin) == NULL) {
+            running = false;
             printf("  Error reading input.\n");
             return;
         }
         int action = atoi(input);
         if (action == 0) {
-            if (set_recovery_voltage_threshold(0.0f)) {
+            bool ok = !g_direct_mode ? wp5_set_cfg_float_rpc("recovery_voltage_threshold", 0.0f) : set_recovery_voltage_threshold(0.0f);
+            if (ok) {
                 printf("  Will do nothing when USB 5V is connected.\n");
-                sleep(2);
-            } else {
+                wp5_ux_sleep(2);
+            } else if (g_direct_mode) {
                 printf("  Failed to set recovery voltage action.\n");
             }
         } else if (action == 1) {
-            if (set_recovery_voltage_threshold(0.1f)) {
+            bool ok = !g_direct_mode ? wp5_set_cfg_float_rpc("recovery_voltage_threshold", 0.1f) : set_recovery_voltage_threshold(0.1f);
+            if (ok) {
                 printf("  Will turn on RPi when USB 5V is connected.\n");
-                sleep(2);
-            } else {
+                wp5_ux_sleep(2);
+            } else if (g_direct_mode) {
                 printf("  Failed to set recovery voltage action.\n");
             }
         } else {
@@ -1841,27 +2195,30 @@ void configure_recovery_voltage_threshold(void) {
     } else {	// Other Witty Pi models
         printf("  Input new recovery voltage (2.0~25.0, value in volts, 0=Disabled): ");
         if (fgets(input, sizeof(input), stdin) == NULL) {
+            running = false;
             printf("  Error reading input.\n");
             return;
         }
         threshold = atof(input);
         if (threshold >= 2.0 && threshold <= 25.0) {
-            if (set_recovery_voltage_threshold(threshold)) {
+            bool ok = !g_direct_mode ? wp5_set_cfg_float_rpc("recovery_voltage_threshold", threshold) : set_recovery_voltage_threshold(threshold);
+            if (ok) {
 				printf("  Recovery voltage threshold is set to %.1fV\n", threshold);
-                sleep(2);
-            } else {
+                wp5_ux_sleep(2);
+            } else if (g_direct_mode) {
                 printf("  Failed to set recovery voltage threshold.\n");
             }
         } else if (threshold < 0.01f && threshold > -0.01f) {
-            if (set_recovery_voltage_threshold(0.0f)) {
+            bool ok = !g_direct_mode ? wp5_set_cfg_float_rpc("recovery_voltage_threshold", 0.0f) : set_recovery_voltage_threshold(0.0f);
+            if (ok) {
                 printf("  Disabled recovery voltage threshold!\n");
-                sleep(2);
-            } else {
+                wp5_ux_sleep(2);
+            } else if (g_direct_mode) {
                 printf("  Failed to disable recovery voltage threshold.\n");
             }
         } else {
             printf("  Please input from 2.0 to 25.0 ...\n");
-            sleep(2);
+            wp5_ux_sleep(2);
         }
     }
 }
@@ -1882,8 +2239,15 @@ int temperature_action_info(bool below, int action, int temperature, char * buff
 		return -1;
 	}
     if (action == -1) {
-        action = (int)i2c_get(-1, below ? I2C_CONF_BELOW_TEMP_ACTION : I2C_CONF_OVER_TEMP_ACTION);
-        temperature = (int8_t)i2c_get(-1, below ? I2C_CONF_BELOW_TEMP_POINT : I2C_CONF_OVER_TEMP_POINT);
+        if (!g_direct_mode) {
+            if (!wp5_get_cfg_int_rpc(below ? "below_temp_action" : "over_temp_action", &action, false) ||
+                !wp5_get_cfg_int_rpc(below ? "below_temp_point" : "over_temp_point", &temperature, false)) {
+                return -1;
+            }
+        } else {
+            action = (int)i2c_get(-1, below ? I2C_CONF_BELOW_TEMP_ACTION : I2C_CONF_OVER_TEMP_ACTION);
+            temperature = (int8_t)i2c_get(-1, below ? I2C_CONF_BELOW_TEMP_POINT : I2C_CONF_OVER_TEMP_POINT);
+        }
         if (action < 0) {
             return -1;
         }
@@ -1908,42 +2272,50 @@ void configure_over_temperature_action(void) {
     
     printf("  Choose action for over temperature (0=None, 1=Startup, 2=Shutdown): ");
     if (read_line(input, sizeof(input)) == NULL) {
+        running = false;
         return;
     }
     
     if (!is_valid_integer_in_range(input, 0, 2, &oa)) {
         printf("  Please input 0, 1 or 2...\n");
-        sleep(2);
+        wp5_ux_sleep(2);
         return;
     }
     if (oa == TEMP_ACTION_NONE) {
-		i2c_set(-1, I2C_CONF_OVER_TEMP_ACTION, 0);
-        sleep(2);
+        if (!g_direct_mode) (void)wp5_set_cfg_int_rpc("over_temp_action", 0);
+		else i2c_set(-1, I2C_CONF_OVER_TEMP_ACTION, 0);
+        wp5_ux_sleep(2);
     } else if (oa == TEMP_ACTION_SHUTDOWN || oa == TEMP_ACTION_STARTUP) {
         printf("  Input over temperature point (-30~80, value in Celsius degree): ");
         if (read_line(input, sizeof(input)) == NULL) {
+            running = false;
             return;
         }
         if (is_valid_integer_in_range(input, -30, 80, &ot)) {
 			bool success = true;
-			success &= i2c_set(-1, I2C_CONF_OVER_TEMP_ACTION, oa);
-			success &= i2c_set(-1, I2C_CONF_OVER_TEMP_POINT, (uint8_t)ot);
+            if (!g_direct_mode) {
+                success &= wp5_set_cfg_int_rpc("over_temp_action", oa);
+                success &= wp5_set_cfg_int_rpc("over_temp_point", ot);
+            } else {
+                success &= i2c_set(-1, I2C_CONF_OVER_TEMP_ACTION, oa);
+                success &= i2c_set(-1, I2C_CONF_OVER_TEMP_POINT, (uint8_t)ot);
+            }
             if (success) {
                 char action_msg[64] = {0};
 				temperature_action_info(false, oa, ot, action_msg, sizeof(action_msg));
                 printf("  Over temperature action is set: %s\n", action_msg);
-                sleep(2);
+                wp5_ux_sleep(2);
             } else {
 				printf("  Over temperature action update failed.\n");
-				sleep(2);
+				wp5_ux_sleep(2);
 			}
         } else {
             printf("  Please input integer between -30 and 80...\n");
-            sleep(2);
+            wp5_ux_sleep(2);
         }
     } else {
         printf("  Please input 0, 1 or 2...\n");
-        sleep(2);
+        wp5_ux_sleep(2);
     }
 }
 
@@ -1957,42 +2329,50 @@ void configure_below_temperature_action(void) {
     
     printf("  Choose action for below temperature (0=None, 1=Startup, 2=Shutdown): ");
     if (read_line(input, sizeof(input)) == NULL) {
+        running = false;
         return;
     }
 	
     if (!is_valid_integer_in_range(input, 0, 2, &ba)) {
         printf("  Please input 0, 1 or 2...\n");
-        sleep(2);
+        wp5_ux_sleep(2);
         return;
     }
     if (ba == TEMP_ACTION_NONE) {
-        i2c_set(-1, I2C_CONF_BELOW_TEMP_ACTION, 0);
-        sleep(2);
+        if (!g_direct_mode) (void)wp5_set_cfg_int_rpc("below_temp_action", 0);
+        else i2c_set(-1, I2C_CONF_BELOW_TEMP_ACTION, 0);
+        wp5_ux_sleep(2);
     } else if (ba == TEMP_ACTION_SHUTDOWN || ba == TEMP_ACTION_STARTUP) {
         printf("  Input below temperature point (-30~80, value in Celsius degree): ");
         if (read_line(input, sizeof(input)) == NULL) {
+            running = false;
             return;
         }
         if (is_valid_integer_in_range(input, -30, 80, &bt)) {
 			bool success = true;
-			success &= i2c_set(-1, I2C_CONF_BELOW_TEMP_ACTION, ba);
-			success &= i2c_set(-1, I2C_CONF_BELOW_TEMP_POINT, (uint8_t)bt);
+            if (!g_direct_mode) {
+                success &= wp5_set_cfg_int_rpc("below_temp_action", ba);
+                success &= wp5_set_cfg_int_rpc("below_temp_point", bt);
+            } else {
+                success &= i2c_set(-1, I2C_CONF_BELOW_TEMP_ACTION, ba);
+                success &= i2c_set(-1, I2C_CONF_BELOW_TEMP_POINT, (uint8_t)bt);
+            }
             if (success) {
                 char action_msg[64] = {0};
 				temperature_action_info(true, ba, bt, action_msg, sizeof(action_msg));
                 printf("  Below temperature action is set: %s\n", action_msg);
-                sleep(2);
+                wp5_ux_sleep(2);
             } else {
 				printf("  Below temperature action update failed.\n");
-				sleep(2);
+				wp5_ux_sleep(2);
 			}
         } else {
             printf("  Please input integer between -30 and 80...\n");
-            sleep(2);
+            wp5_ux_sleep(2);
         }
     } else {
         printf("  Please input 0, 1 or 2...\n");
-        sleep(2);
+        wp5_ux_sleep(2);
     }
 }
 
@@ -2095,7 +2475,13 @@ static void configure_dst(void) {
     }
     Wp5DstRule current = {0};
     bool applied = false;
-    bool current_valid = wp5_read_dst_settings(&current, &applied);
+    bool current_valid = false;
+    if (!g_direct_mode) {
+        Wp5RpcError err;
+        current_valid = (wp5rpc_get_dst(g_socket_path, &current, &applied, &err) == 0);
+    } else {
+        current_valid = wp5_read_dst_settings(&current, &applied);
+    }
     if (!current_valid) {
         printf("  Cannot decode current DST configuration (or I2C read failed).\n");
         printf("  You can replace it below, but review the result carefully.\n");
@@ -2167,14 +2553,21 @@ static void configure_dst(void) {
             printf("  Task cancelled.\n");
             return;
         }
-        if (wp5_set_dst_settings(&requested)) {
+        bool dis_ok = false;
+        if (!g_direct_mode) {
+            Wp5RpcError err;
+            dis_ok = (wp5rpc_disable_dst(g_socket_path, &err) == 0);
+            if (!dis_ok) report_rpc_error("disable automatic DST", &err);
+        } else {
+            dis_ok = wp5_set_dst_settings(&requested);
+            if (!dis_ok) printf("  Failed to disable automatic DST. Check the I2C log.\n");
+        }
+        if (dis_ok) {
             printf("  Automatic DST disabled. RTC time was not changed.\n");
-            if (is_script_in_use()) {
+            if (g_direct_mode ? is_script_in_use() : g_script_in_use_cached) {
                 printf("  NOTICE: An active schedule script may retain pending actions computed\n");
                 printf("  under the old DST rule. Re-activate the script to refresh them.\n");
             }
-        } else {
-            printf("  Failed to disable automatic DST. Check the I2C log.\n");
         }
         return;
     }
@@ -2196,14 +2589,21 @@ static void configure_dst(void) {
         printf("  Task cancelled.\n");
         return;
     }
-    if (wp5_set_dst_settings(&requested)) {
+    bool set_ok = false;
+    if (!g_direct_mode) {
+        Wp5RpcError err;
+        set_ok = (wp5rpc_set_dst(g_socket_path, NULL, &requested, &err) == 0);
+        if (!set_ok) report_rpc_error("configure DST", &err);
+    } else {
+        set_ok = wp5_set_dst_settings(&requested);
+        if (!set_ok) printf("  Failed to configure DST. Check the Linux timezone and I2C log.\n");
+    }
+    if (set_ok) {
         printf("  Firmware DST configuration updated successfully.\n");
-        if (is_script_in_use()) {
+        if (g_direct_mode ? is_script_in_use() : g_script_in_use_cached) {
             printf("  NOTICE: An active schedule script may retain pending actions computed\n");
             printf("  under the old DST rule. Re-activate the script to refresh them.\n");
         }
-    } else {
-        printf("  Failed to configure DST. Check the Linux timezone and I2C log.\n");
     }
 }
 
@@ -2212,7 +2612,12 @@ static void configure_voltage_confirmation(void) {
         printf("  Voltage confirmation requires firmware v1.8 or later.\n");
         return;
     }
-    int current = wp5_get_voltage_confirm_count();
+    int current = -1;
+    if (!g_direct_mode) {
+        if (!wp5_get_cfg_int_rpc("voltage_confirm_count", &current, true)) return;
+    } else {
+        current = wp5_get_voltage_confirm_count();
+    }
     if (current < 0) {
         printf("  Failed to read voltage confirmation setting.\n");
         return;
@@ -2223,9 +2628,11 @@ static void configure_voltage_confirmation(void) {
     int count;
     if (!request_input_number("New additional confirmations (0-5): ",
                               0, 5, &count, 2)) return;
-    if (wp5_set_voltage_confirm_count(count))
+    bool ok = !g_direct_mode ? wp5_set_cfg_int_rpc("voltage_confirm_count", count)
+                             : wp5_set_voltage_confirm_count(count);
+    if (ok)
         printf("  Voltage confirmation set to %d extra reading(s).\n", count);
-    else
+    else if (g_direct_mode)
         printf("  Failed to update voltage confirmation setting.\n");
 }
 
@@ -2237,13 +2644,26 @@ void other_settings(void) {
     printf("  Other Settings...\n");
     printf("--------------------------------------------------------------------------------\n");
 
-    int i2c_dev = open_i2c_device();
-    if (i2c_dev < 0) {
-        return;
+    int i2c_dev = -1;
+    char *all_cfg = NULL;
+    size_t all_len = 0;
+    if (!g_direct_mode) {
+        Wp5RpcError err;
+        if (wp5rpc_get_config(g_socket_path, NULL, &all_cfg, &err) != 0) {
+            report_rpc_error("read configuration", &err);
+            return;
+        }
+        all_len = strlen(all_cfg);
+    } else {
+        i2c_dev = open_i2c_device();
+        if (i2c_dev < 0) {
+            return;
+        }
     }
     
     // [1] Default state when powered
-    uint8_t dod = i2c_get(i2c_dev, I2C_CONF_DEFAULT_ON_DELAY);
+    uint8_t dod = !g_direct_mode ? (uint8_t)wp5_json_get_i64(all_cfg, all_len, "default_state", 0)
+                                 : (uint8_t)i2c_get(i2c_dev, I2C_CONF_DEFAULT_ON_DELAY);
     printf("  [ 1] Default state when powered");
     if (dod == 255) {
         printf(" [default OFF]\n");
@@ -2252,43 +2672,52 @@ void other_settings(void) {
     }
     
     // [2] Power cut delay after shutdown
-    uint8_t pcd = i2c_get(i2c_dev, I2C_CONF_POWER_CUT_DELAY);
+    uint8_t pcd = !g_direct_mode ? (uint8_t)wp5_json_get_i64(all_cfg, all_len, "power_cut_delay", 0)
+                                 : (uint8_t)i2c_get(i2c_dev, I2C_CONF_POWER_CUT_DELAY);
     printf("  [ 2] Power cut delay after shutdown [%d Seconds]\n", pcd);
     
     // [3] Pulsing interval during sleep
-    uint8_t pi = i2c_get(i2c_dev, I2C_CONF_PULSE_INTERVAL);
+    uint8_t pi = !g_direct_mode ? (uint8_t)wp5_json_get_i64(all_cfg, all_len, "pulse_interval", 0)
+                                : (uint8_t)i2c_get(i2c_dev, I2C_CONF_PULSE_INTERVAL);
     printf("  [ 3] Pulsing interval during sleep [%d Seconds]\n", pi);
     
     // [4] White LED pulse length
-    uint8_t led = i2c_get(i2c_dev, I2C_CONF_BLINK_LED);
+    uint8_t led = !g_direct_mode ? (uint8_t)wp5_json_get_i64(all_cfg, all_len, "led_pulse_width", 0)
+                                 : (uint8_t)i2c_get(i2c_dev, I2C_CONF_BLINK_LED);
     printf("  [ 4] White LED pulse length [%d ms]\n", led);
     
     // [5] Dummy load pulse length
-    uint8_t dload = i2c_get(i2c_dev, I2C_CONF_DUMMY_LOAD);
+    uint8_t dload = !g_direct_mode ? (uint8_t)wp5_json_get_i64(all_cfg, all_len, "dummy_load_width", 0)
+                                   : (uint8_t)i2c_get(i2c_dev, I2C_CONF_DUMMY_LOAD);
     printf("  [ 5] Dummy load pulse length [%d ms]\n", dload);
     
     // [6] V-USB adjustment
-    uint8_t vusbAdj = i2c_get(i2c_dev, I2C_CONF_ADJ_VUSB);
-    float vusbAdj_float = (float)(int8_t)vusbAdj / 100.0f;
+    int8_t vusbAdj = !g_direct_mode ? (int8_t)wp5_json_get_i64(all_cfg, all_len, "adj_vusb", 0)
+                                    : (int8_t)i2c_get(i2c_dev, I2C_CONF_ADJ_VUSB);
+    float vusbAdj_float = (float)vusbAdj / 100.0f;
     printf("  [ 6] V-USB adjustment [%+.2fV]\n", vusbAdj_float);
     
     // [7] V-IN adjustment
-    uint8_t vinAdj = i2c_get(i2c_dev, I2C_CONF_ADJ_VIN);
-    float vinAdj_float = (float)(int8_t)vinAdj / 100.0f;
+    int8_t vinAdj = !g_direct_mode ? (int8_t)wp5_json_get_i64(all_cfg, all_len, "adj_vin", 0)
+                                   : (int8_t)i2c_get(i2c_dev, I2C_CONF_ADJ_VIN);
+    float vinAdj_float = (float)vinAdj / 100.0f;
     printf("  [ 7] V-IN  adjustment [%+.2fV]\n", vinAdj_float);
     
     // [8] V-OUT adjustment
-    uint8_t voutAdj = i2c_get(i2c_dev, I2C_CONF_ADJ_VOUT);
-    float voutAdj_float = (float)(int8_t)voutAdj / 100.0f;
+    int8_t voutAdj = !g_direct_mode ? (int8_t)wp5_json_get_i64(all_cfg, all_len, "adj_vout", 0)
+                                    : (int8_t)i2c_get(i2c_dev, I2C_CONF_ADJ_VOUT);
+    float voutAdj_float = (float)voutAdj / 100.0f;
     printf("  [ 8] V-OUT adjustment [%+.2fV]\n", voutAdj_float);
     
     // [9] I-OUT adjustment
-    uint8_t ioutAdj = i2c_get(i2c_dev, I2C_CONF_ADJ_IOUT);
-    float ioutAdj_float = (float)(int8_t)ioutAdj / 1000.0f;
+    int8_t ioutAdj = !g_direct_mode ? (int8_t)wp5_json_get_i64(all_cfg, all_len, "adj_iout", 0)
+                                    : (int8_t)i2c_get(i2c_dev, I2C_CONF_ADJ_IOUT);
+    float ioutAdj_float = (float)ioutAdj / 1000.0f;
     printf("  [ 9] I-OUT adjustment [%+.3fA]\n", ioutAdj_float);
 	
 	// [10] Power source setting
-    int psp = i2c_get(i2c_dev, I2C_CONF_PS_PRIORITY);
+    int psp = !g_direct_mode ? (int)wp5_json_get_i64(all_cfg, all_len, "ps_priority", -1)
+                             : i2c_get(i2c_dev, I2C_CONF_PS_PRIORITY);
     if (model == MODEL_WITTYPI_5_MINI) {
         if (psp == 0) {
             printf("  [10] Power source [V-USB]\n");
@@ -2312,7 +2741,8 @@ void other_settings(void) {
     }
 
 	// [11] Watchdog
-    uint8_t wdg = i2c_get(i2c_dev, I2C_CONF_WATCHDOG);
+    uint8_t wdg = !g_direct_mode ? (uint8_t)wp5_json_get_i64(all_cfg, all_len, "watchdog", 0)
+                                 : (uint8_t)i2c_get(i2c_dev, I2C_CONF_WATCHDOG);
 	if (wdg) {
 		printf("  [11] Watchdog [Enabled, allow %d missing heartbeats]\n", wdg);
 	} else {
@@ -2320,7 +2750,8 @@ void other_settings(void) {
 	}
 	
 	// [12] Log to file
-    uint8_t ltf = i2c_get(i2c_dev, I2C_CONF_LOG_TO_FILE);
+    uint8_t ltf = !g_direct_mode ? (uint8_t)wp5_json_get_i64(all_cfg, all_len, "log_to_file", 0)
+                                 : (uint8_t)i2c_get(i2c_dev, I2C_CONF_LOG_TO_FILE);
 	printf("  [12] Log to file on Witty Pi [%s]\n", ltf ? "Yes" : "No");
 
     // [13] VIN hot standby
@@ -2328,7 +2759,8 @@ void other_settings(void) {
         firmware_supports_vin_hot_standby() &&
         model != MODEL_WITTYPI_5_MINI;
     if (vin_hot_standby_supported) {
-        int vhs = i2c_get(i2c_dev, I2C_CONF_VIN_HOT_STANDBY);
+        int vhs = !g_direct_mode ? (int)wp5_json_get_i64(all_cfg, all_len, "vin_hot_standby", -1)
+                                 : i2c_get(i2c_dev, I2C_CONF_VIN_HOT_STANDBY);
         if (vhs < 0) {
             printf("  [13] VIN hot standby when V-USB has priority [Read error]\n");
         } else {
@@ -2344,14 +2776,18 @@ void other_settings(void) {
     if (fw18) {
         Wp5DstRule rule;
         bool applied;
-        if (wp5_read_dst_settings(&rule, &applied)) {
+        Wp5RpcError derr;
+        bool dok = !g_direct_mode ? (wp5rpc_get_dst(g_socket_path, &rule, &applied, &derr) == 0)
+                                  : wp5_read_dst_settings(&rule, &applied);
+        if (dok) {
             printf("  [14] Automatic DST [%s", rule.offset_minutes ? "Enabled" : "Disabled");
             if (rule.offset_minutes) printf(", currently %s", applied ? "DST" : "standard time");
             printf("]\n");
         } else {
             printf("  [14] Automatic DST [Read error]\n");
         }
-        int count = wp5_get_voltage_confirm_count();
+        int count = !g_direct_mode ? (int)wp5_json_get_i64(all_cfg, all_len, "voltage_confirm_count", -1)
+                                   : wp5_get_voltage_confirm_count();
         if (count >= 0) printf("  [15] Voltage confirmations [%d additional]\n", count);
         else printf("  [15] Voltage confirmations [Read error]\n");
     } else {
@@ -2359,8 +2795,11 @@ void other_settings(void) {
         printf("  [15] Voltage confirmations [requires firmware v1.8+]\n");
     }
     printf("  [16] Return to main menu\n");
-    
-    close_i2c_device(i2c_dev);
+
+    free(all_cfg);
+    if (i2c_dev >= 0) {
+        close_i2c_device(i2c_dev);
+    }
     
     int optionCount = 16;
     
@@ -2369,13 +2808,13 @@ void other_settings(void) {
 	bool valid;
 	if (!input_number(1, optionCount, &value, &valid, 2)) {
 		printf("\n");
-		usleep(100000);
+		wp5_ux_usleep(100000);
 		return;	// Empty input, return to main menu
 	}
 	
 	if (!valid) {
 		printf("\n");
-        usleep(1000000);
+        wp5_ux_usleep(1000000);
 		other_settings();
 		return;	// Invalid input, retry
     }
@@ -2384,83 +2823,82 @@ void other_settings(void) {
     switch (value) {
         case 1:	// Default state when powered
 			if (request_input_number("Input the delay (in second) to turn on Raspberry Pi after getting powered (255=off): ", 0, 255, &input, 2)) {
-				i2c_set(-1, I2C_CONF_DEFAULT_ON_DELAY, input);
-				if (input == 255) {
-					printf("  Auto power-on is disabled!\n");
-				} else {
-					printf("  Auto power-on delay is set to %d seconds!\n", input);
-				}
+				bool ok = !g_direct_mode ? wp5_set_cfg_int_rpc("default_state", input) : i2c_set(-1, I2C_CONF_DEFAULT_ON_DELAY, input);
+				if (ok) {
+                    if (input == 255) printf("  Auto power-on is disabled!\n");
+                    else printf("  Auto power-on delay is set to %d seconds!\n", input);
+                }
 			} else {
 				other_settings();
 			}
             break;
         case 2:	// Power cut delay after shutdown
 			if (request_input_number("Input the delay (in second) to cut Raspberry Pi's power after shutdown: ", 0, 255, &input, 2)) {
-				i2c_set(-1, I2C_CONF_POWER_CUT_DELAY, input);
-				printf("  Power cut delay is set to %d seconds!\n", input);
+				bool ok = !g_direct_mode ? wp5_set_cfg_int_rpc("power_cut_delay", input) : i2c_set(-1, I2C_CONF_POWER_CUT_DELAY, input);
+				if (ok) printf("  Power cut delay is set to %d seconds!\n", input);
 			} else {
 				other_settings();
 			}
             break;
         case 3:	// Pulsing interval during sleep
             if (request_input_number("Input the interval in seconds, for pulsing LED and dummy load: ", 0, 255, &input, 2)) {
-				i2c_set(-1, I2C_CONF_PULSE_INTERVAL, input);
-				printf("  Pulsing interval is set to %d seconds!\n", input);
+				bool ok = !g_direct_mode ? wp5_set_cfg_int_rpc("pulse_interval", input) : i2c_set(-1, I2C_CONF_PULSE_INTERVAL, input);
+				if (ok) printf("  Pulsing interval is set to %d seconds!\n", input);
 			} else {
 				other_settings();
 			}
             break;
         case 4:	// White LED pulse length
             if (request_input_number("Input the pulse length (in ms) for LED: ", 0, 255, &input, 2)) {
-				i2c_set(-1, I2C_CONF_BLINK_LED, input);
-				printf("  LED blink duration is set to %d ms!\n", input);
+				bool ok = !g_direct_mode ? wp5_set_cfg_int_rpc("led_pulse_width", input) : i2c_set(-1, I2C_CONF_BLINK_LED, input);
+				if (ok) printf("  LED blink duration is set to %d ms!\n", input);
 			} else {
 				other_settings();
 			}
             break;
         case 5:	// Dummy load pulse length
             if (request_input_number("Input the pulse length (in ms) for dummy load: ", 0, 255, &input, 2)) {
-				i2c_set(-1, I2C_CONF_DUMMY_LOAD, input);
-				printf("  Dummy load active duration is set to %d ms!\n", input);
+				bool ok = !g_direct_mode ? wp5_set_cfg_int_rpc("dummy_load_width", input) : i2c_set(-1, I2C_CONF_DUMMY_LOAD, input);
+				if (ok) printf("  Dummy load active duration is set to %d ms!\n", input);
 			} else {
 				other_settings();
 			}
             break;
         case 6:	// V-USB adjustment
             if (request_input_number("Input the adjust value (in 0.01V) for measured V-USB (-127~127): ", -127, 127, &input, 2)) {
-				i2c_set(-1, I2C_CONF_ADJ_VUSB, input);
-				printf("  V-USB adjust value is set to %+.2fV!\n", (float)input / 100.0f);
+				bool ok = !g_direct_mode ? wp5_set_cfg_int_rpc("adj_vusb", input) : i2c_set(-1, I2C_CONF_ADJ_VUSB, input);
+				if (ok) printf("  V-USB adjust value is set to %+.2fV!\n", (float)input / 100.0f);
 			} else {
 				other_settings();
 			}
             break;
         case 7:	// V-IN adjustment
 			if (request_input_number("Input the adjust value (in 0.01V) for measured V-IN (-127~127): ", -127, 127, &input, 2)) {
-				i2c_set(-1, I2C_CONF_ADJ_VIN, input);
-				printf("  V-IN adjust value is set to %+.2fV!\n", (float)input / 100.0f);
+				bool ok = !g_direct_mode ? wp5_set_cfg_int_rpc("adj_vin", input) : i2c_set(-1, I2C_CONF_ADJ_VIN, input);
+				if (ok) printf("  V-IN adjust value is set to %+.2fV!\n", (float)input / 100.0f);
 			} else {
 				other_settings();
 			}
             break;
         case 8:	// V-OUT adjustment
 			if (request_input_number("Input the adjust value (in 0.01V) for measured V-OUT (-127~127): ", -127, 127, &input, 2)) {
-				i2c_set(-1, I2C_CONF_ADJ_VOUT, input);
-				printf("  V-OUT adjust value is set to %+.2fV!\n", (float)input / 100.0f);
+				bool ok = !g_direct_mode ? wp5_set_cfg_int_rpc("adj_vout", input) : i2c_set(-1, I2C_CONF_ADJ_VOUT, input);
+				if (ok) printf("  V-OUT adjust value is set to %+.2fV!\n", (float)input / 100.0f);
 			} else {
 				other_settings();
 			}
             break;
 		case 9:	// I-OUT adjustment
 			if (request_input_number("Input the adjust value (in 0.001A) for measured I-OUT (-127~127): ", -127, 127, &input, 2)) {
-				i2c_set(-1, I2C_CONF_ADJ_IOUT, input);
-				printf("  I-OUT adjust value is set to %+.3fA!\n", (float)input / 1000.0f);
+				bool ok = !g_direct_mode ? wp5_set_cfg_int_rpc("adj_iout", input) : i2c_set(-1, I2C_CONF_ADJ_IOUT, input);
+				if (ok) printf("  I-OUT adjust value is set to %+.3fA!\n", (float)input / 1000.0f);
 			} else {
 				other_settings();
 			}
             break;
 		case 10:// Power source setting
             if (model == MODEL_WITTYPI_5_MINI) {
-                int current = i2c_get(-1, I2C_CONF_PS_PRIORITY);
+                int current = psp;
 
                 if (request_input_number(
                         "Specify the actual power source (0=V-USB, 1=V-IN via external DC/DC): ",
@@ -2477,10 +2915,11 @@ void other_settings(void) {
                         }
                     }
 
-                    if (i2c_set(-1, I2C_CONF_PS_PRIORITY, input)) {
+                    bool ok = !g_direct_mode ? wp5_set_cfg_int_rpc("ps_priority", input) : i2c_set(-1, I2C_CONF_PS_PRIORITY, input);
+                    if (ok) {
                         printf("  Power source is set to %s.\n",
                                input ? "V-IN via external DC/DC" : "V-USB");
-                    } else {
+                    } else if (g_direct_mode) {
                         printf("  Failed to update power source.\n");
                     }
                 } else {
@@ -2490,9 +2929,11 @@ void other_settings(void) {
                 if (request_input_number(
                         "Specify the power source with higher priority (0=V-USB, 1=V-IN): ",
                         0, 1, &input, 2)) {
-                    i2c_set(-1, I2C_CONF_PS_PRIORITY, input);
-                    printf("  %s is set to have higher priority!\n",
-                           input ? "V-IN" : "V-USB");
+                    bool ok = !g_direct_mode ? wp5_set_cfg_int_rpc("ps_priority", input) : i2c_set(-1, I2C_CONF_PS_PRIORITY, input);
+                    if (ok) {
+                        printf("  %s is set to have higher priority!\n",
+                               input ? "V-IN" : "V-USB");
+                    }
                 } else {
                     other_settings();
                 }
@@ -2500,20 +2941,19 @@ void other_settings(void) {
             break;
 		case 11:// Watchdog
 			if (request_input_number("Input the number of allowed missing heartbeats for watchdog (0~255, 0=Disabled): ", 0, 255, &input, 2)) {
-				i2c_set(-1, I2C_CONF_WATCHDOG, input);
-				if (input) {
-					printf("  Watchdog is enabled with %d allow missing heartbeats!\n", input);
-				} else {
-					printf("  Watchdog is disabled!\n");
-				}
+				bool ok = !g_direct_mode ? wp5_set_cfg_int_rpc("watchdog", input) : i2c_set(-1, I2C_CONF_WATCHDOG, input);
+				if (ok) {
+                    if (input) printf("  Watchdog is enabled with %d allow missing heartbeats!\n", input);
+                    else printf("  Watchdog is disabled!\n");
+                }
 			} else {
 				other_settings();
 			}
 			break;
 		case 12:// Log to file
 			if (request_input_number("Specify whether to write log file on Witty Pi (0=No, 1=Yes): ", 0, 1, &input, 2)) {
-				i2c_set(-1, I2C_CONF_LOG_TO_FILE, input);
-				printf("  %s log file on Witty Pi!\n", input ? "Write" : "Do not write");
+				bool ok = !g_direct_mode ? wp5_set_cfg_int_rpc("log_to_file", input) : i2c_set(-1, I2C_CONF_LOG_TO_FILE, input);
+				if (ok) printf("  %s log file on Witty Pi!\n", input ? "Write" : "Do not write");
 			} else {
 				other_settings();
 			}
@@ -2521,7 +2961,7 @@ void other_settings(void) {
         case 13:// VIN hot standby
             if (model == MODEL_WITTYPI_5_MINI) {
                 printf("  VIN hot standby is not applicable to Witty Pi 5 Mini.\n");
-                sleep(2);
+                wp5_ux_sleep(2);
                 break;
             }
             if (!vin_hot_standby_supported) {
@@ -2529,13 +2969,14 @@ void other_settings(void) {
                        FW_VIN_HOT_STANDBY_REQUIRED_MAJOR,
                        FW_VIN_HOT_STANDBY_REQUIRED_MINOR);
                 printf("  Please update the Witty Pi 5 firmware first.\n");
-                sleep(2);
+                wp5_ux_sleep(2);
                 break;
             }
             if (request_input_number("Keep VIN DC/DC enabled while V-USB has priority? (0=No, 1=Yes): ", 0, 1, &input, 2)) {
-                if (i2c_set(-1, I2C_CONF_VIN_HOT_STANDBY, input)) {
+                bool ok = !g_direct_mode ? wp5_set_cfg_int_rpc("vin_hot_standby", input) : i2c_set(-1, I2C_CONF_VIN_HOT_STANDBY, input);
+                if (ok) {
                     printf("  VIN hot standby is now %s!\n", input ? "enabled" : "disabled");
-                } else {
+                } else if (g_direct_mode) {
                     printf("  Failed to update VIN hot standby.\n");
                 }
             } else {
@@ -2593,47 +3034,67 @@ void reset_data(void) {
     
     switch (value) {
         case 1:	// Clear scheduled startup time
-			if (clear_startup_time()) {
+            if (!g_direct_mode) {
+                Wp5RpcError err;
+                if (wp5rpc_clear_alarm(g_socket_path, "startup", &err) == 0) printf("  Scheduled startup time is cleared!\n");
+                else report_rpc_error("clear startup time", &err);
+            } else if (clear_startup_time()) {
                 printf("  Scheduled startup time is cleared!\n");
             } else {
                 printf("  Failed to clear startup time!\n");
             }
             return;
         case 2:	// Clear scheduled shutdown time
-			if (clear_shutdown_time()) {
+            if (!g_direct_mode) {
+                Wp5RpcError err;
+                if (wp5rpc_clear_alarm(g_socket_path, "shutdown", &err) == 0) printf("  Scheduled shutdown time is cleared!\n");
+                else report_rpc_error("clear shutdown time", &err);
+            } else if (clear_shutdown_time()) {
                 printf("  Scheduled shutdown time is cleared!\n");
             } else {
                 printf("  Failed to clear shutdown time!\n");
             }
             return;
 		case 3:	// Stop using schedule script
-            if (run_admin_command_expect_ok(I2C_ADMIN_PWD_CMD_PURGE_SCRIPT, "stop using schedule script")) {
+            if (!g_direct_mode) {
+                Wp5RpcError err;
+                if (wp5rpc_purge_schedule(g_socket_path, &err) == 0) printf("  Schedule script is not being used now!\n");
+                else report_rpc_error("stop using schedule script", &err);
+            } else if (run_admin_command_expect_ok(I2C_ADMIN_PWD_CMD_PURGE_SCRIPT, "stop using schedule script")) {
                 printf("  Schedule script is not being used now!\n");
             }
 			return;
 		case 4:	// Clear low-voltage threshold
-			if (i2c_set(-1, I2C_CONF_LOW_VOLTAGE, 0)) {
+            if (!g_direct_mode) {
+                if (wp5_set_cfg_float_rpc("low_voltage_threshold", 0.0f)) printf("  Low-voltage threshold is cleared!\n");
+            } else if (i2c_set(-1, I2C_CONF_LOW_VOLTAGE, 0)) {
                 printf("  Low-voltage threshold is cleared!\n");
             } else {
                 printf("  Failed to clear low-voltage threshold!\n");
             }
             return;
 		case 5:	// Clear recovery-voltage threshold
-			if (i2c_set(-1, I2C_CONF_RECOVERY_VOLTAGE, 0)) {
+            if (!g_direct_mode) {
+                if (wp5_set_cfg_float_rpc("recovery_voltage_threshold", 0.0f)) printf("  Recovery-voltage threshold is cleared!\n");
+            } else if (i2c_set(-1, I2C_CONF_RECOVERY_VOLTAGE, 0)) {
                 printf("  Recovery-voltage threshold is cleared!\n");
             } else {
                 printf("  Failed to clear recovery-voltage threshold!\n");
             }
             return;
 		case 6: // Clear over-temperature action
-			if (i2c_set(-1, I2C_CONF_OVER_TEMP_ACTION, 0)) {
+            if (!g_direct_mode) {
+                if (wp5_set_cfg_int_rpc("over_temp_action", 0)) printf("  Over-temperature action is cleared!\n");
+            } else if (i2c_set(-1, I2C_CONF_OVER_TEMP_ACTION, 0)) {
                 printf("  Over-temperature action is cleared!\n");
             } else {
                 printf("  Failed to clear over-temperature action!\n");
             }
             return;
 		case 7: // Clear below-temperature action
-			if (i2c_set(-1, I2C_CONF_BELOW_TEMP_ACTION, 0)) {
+            if (!g_direct_mode) {
+                if (wp5_set_cfg_int_rpc("below_temp_action", 0)) printf("  Below-temperature action is cleared!\n");
+            } else if (i2c_set(-1, I2C_CONF_BELOW_TEMP_ACTION, 0)) {
                 printf("  Below-temperature action is cleared!\n");
             } else {
                 printf("  Failed to clear below-temperature action!\n");
@@ -2645,20 +3106,35 @@ void reset_data(void) {
             }
             return;
 		case 9: // Perform all actions above
+            if (!g_direct_mode) {
+                Wp5RpcError err;
+                if (wp5rpc_clear_alarm(g_socket_path, "both", &err) != 0) { report_rpc_error("clear alarms", &err); return; }
+                wp5_ux_usleep(100000);
+                if (wp5rpc_purge_schedule(g_socket_path, &err) != 0) { report_rpc_error("stop using schedule script", &err); return; }
+                wp5_ux_usleep(100000);
+                (void)wp5_set_cfg_float_rpc("low_voltage_threshold", 0.0f);
+                (void)wp5_set_cfg_float_rpc("recovery_voltage_threshold", 0.0f);
+                (void)wp5_set_cfg_int_rpc("over_temp_action", 0);
+                (void)wp5_set_cfg_int_rpc("below_temp_action", 0);
+                wp5_ux_usleep(100000);
+                if (!run_admin_command_expect_ok(I2C_ADMIN_PWD_CMD_RESET_CONF, "reset all configurations")) return;
+                printf("  All cleared!\n");
+                return;
+            }
 			if (!clear_startup_time()) {
                 printf("  Failed to clear startup time!\n");
                 return;
             }
-            usleep(100000);
+            wp5_ux_usleep(100000);
 			if (!clear_shutdown_time()) {
                 printf("  Failed to clear shutdown time!\n");
                 return;
             }
-            usleep(100000);
+            wp5_ux_usleep(100000);
             if (!run_admin_command_expect_ok(I2C_ADMIN_PWD_CMD_PURGE_SCRIPT, "stop using schedule script")) {
                 return;
             }
-            usleep(100000);
+            wp5_ux_usleep(100000);
 			int i2c_dev = open_i2c_device();
 			if (i2c_dev >= 0) {
 				if (!i2c_set(i2c_dev, I2C_CONF_LOW_VOLTAGE, 0)) {
@@ -2678,7 +3154,7 @@ void reset_data(void) {
                 printf("  Can not access I2C device!\n");
                 return;
             }
-            usleep(100000);
+            wp5_ux_usleep(100000);
             if (!run_admin_command_expect_ok(I2C_ADMIN_PWD_CMD_RESET_CONF, "reset all configurations")) {
                 return;
             }
@@ -2817,46 +3293,74 @@ void administrate(void) {
  */
 void do_main_menu(void) {
     bool file_admin_supported = firmware_supports_file_management();
+    ScheduledTimeState sd = {0}, su = {0};
+    bool script_in_use = false;
+    float lv = -1.0f, rv = -1.0f;
+    int oa = -1, ot = 0, ba = -1, bt = 0;
+
+    if (!g_direct_mode) {
+        Wp5AlarmState asu = {0}, asd = {0};
+        Wp5RpcError err;
+        if (wp5rpc_get_alarms(g_socket_path, &asu, &asd, &err) == 0) {
+            su = (ScheduledTimeState){.valid = asu.valid, .date = asu.day, .hour = asu.hour, .minute = asu.minute, .second = asu.second};
+            sd = (ScheduledTimeState){.valid = asd.valid, .date = asd.day, .hour = asd.hour, .minute = asd.minute, .second = asd.second};
+        }
+        script_in_use = g_script_in_use_cached;
+        char *cfg_json = NULL;
+        if (wp5rpc_get_config(g_socket_path, NULL, &cfg_json, &err) == 0) {
+            size_t clen = strlen(cfg_json);
+            lv = (float)wp5_json_get_dbl(cfg_json, clen, "low_voltage_threshold", -1.0);
+            rv = (float)wp5_json_get_dbl(cfg_json, clen, "recovery_voltage_threshold", -1.0);
+            oa = (int)wp5_json_get_i64(cfg_json, clen, "over_temp_action", -1);
+            ot = (int)wp5_json_get_i64(cfg_json, clen, "over_temp_point", 0);
+            ba = (int)wp5_json_get_i64(cfg_json, clen, "below_temp_action", -1);
+            bt = (int)wp5_json_get_i64(cfg_json, clen, "below_temp_point", 0);
+            free(cfg_json);
+        }
+    } else {
+        sd.valid = get_shutdown_time(&sd.date, &sd.hour, &sd.minute, &sd.second);
+        su.valid = get_startup_time(&su.date, &su.hour, &su.minute, &su.second);
+        script_in_use = is_script_in_use();
+        lv = get_low_voltage_threshold();
+        rv = get_recovery_voltage_threshold();
+    }
 
     printf("  1. Write system time to RTC\n");
     printf("  2. Write RTC time to system\n");
     printf("  3. Synchronize with network time\n");
     printf("  4. Schedule next shutdown");
-    uint8_t date, hour, minute, second;
-    if (get_shutdown_time(&date, &hour, &minute, &second)) {
-        printf(" [%02d %02d:%02d:%02d]", date, hour, minute, second);
+    if (sd.valid) {
+        printf(" [%02d %02d:%02d:%02d]", sd.date, sd.hour, sd.minute, sd.second);
     }
     printf("\n");
     printf("  5. Schedule next startup ");
-    if (get_startup_time(&date, &hour, &minute, &second)) {
-        printf(" [%02d %02d:%02d:%02d]", date, hour, minute, second);
+    if (su.valid) {
+        printf(" [%02d %02d:%02d:%02d]", su.date, su.hour, su.minute, su.second);
     }
     printf("\n");
     if (file_admin_supported) {
-        printf("  6. Manage schedule scripts...%s\n", is_script_in_use() ? " (in use)" : "");
+        printf("  6. Manage schedule scripts...%s\n", script_in_use ? " (in use)" : "");
     } else {
-        printf("  6. Choose schedule script%s\n", is_script_in_use() ? " (in use)" : "");
+        printf("  6. Choose schedule script%s\n", script_in_use ? " (in use)" : "");
     }
     printf("  7. Set low voltage threshold");
-    float lv = get_low_voltage_threshold();
     if (lv > 0.01f) {
         printf(" [%.1fV]", lv);
     }
     printf("\n");
     printf("  8. Set recovery voltage threshold");
-    float rv = get_recovery_voltage_threshold();
     if (rv > 0.01f) {
         printf(" [%.1fV]", rv);
     }
     printf("\n");
     printf("  9. Set over temperature action");
     char buf[32];
-    if (temperature_action_info(false, -1, -1, buf, 32) > 0) {
+    if (temperature_action_info(false, g_direct_mode ? -1 : oa, ot, buf, 32) > 0) {
         printf("  [%s]", buf);
     }
     printf("\n");
     printf(" 10. Set below temperature action");
-    if (temperature_action_info(true, -1, -1, buf, 32) > 0) {
+    if (temperature_action_info(true, g_direct_mode ? -1 : ba, bt, buf, 32) > 0) {
         printf(" [%s]", buf);
     }
     printf("\n");
@@ -2869,31 +3373,43 @@ void do_main_menu(void) {
     int value;
     bool valid;
     if (!input_number(1, 14, &value, &valid, 1)) {
-        usleep(100000);
+        wp5_ux_usleep(100000);
         printf("\n");
-        return; // Invalid input, do nothing
+        return; // Invalid input or EOF
     }
 
     if (!valid) {
-        usleep(1000000);
+        wp5_ux_usleep(1000000);
     } else {
         switch (value) {
             case 1:     // Write system time to RTC
-                if (system_to_rtc()) {
+                if (!g_direct_mode) {
+                    Wp5RpcError err;
+                    if (wp5rpc_sync_rtc(g_socket_path, "to-rtc", &err) == 0) printf("System -> RTC OK\n");
+                    else report_rpc_error("sync system time to RTC", &err);
+                } else if (system_to_rtc()) {
                     printf("System -> RTC OK\n");
                 } else {
                     printf("Write failed\n");
                 }
                 break;
             case 2:     // Write RTC time to system
-                if (rtc_to_system()) {
+                if (!g_direct_mode) {
+                    Wp5RpcError err;
+                    if (wp5rpc_sync_rtc(g_socket_path, "to-sys", &err) == 0) printf("RTC -> System OK\n");
+                    else report_rpc_error("sync RTC time to system", &err);
+                } else if (rtc_to_system()) {
                     printf("RTC -> System OK\n");
                 } else {
                     printf("Write failed\n");
                 }
                 break;
             case 3:     // Synchronize with network time
-                if (network_to_system_and_rtc()) {
+                if (!g_direct_mode) {
+                    Wp5RpcError err;
+                    if (wp5rpc_sync_rtc(g_socket_path, "network", &err) == 0) printf("Network -> System -> RTC OK\n");
+                    else report_rpc_error("synchronize with network time", &err);
+                } else if (network_to_system_and_rtc()) {
                     printf("Network -> System -> RTC OK\n");
                 } else {
                     printf("Synchronization failed\n");
@@ -2934,36 +3450,100 @@ void do_main_menu(void) {
                 administrate();
                 break;
             case 14:    // Exit
-                handle_signal(2);
+                running = false;
+                printf("\nExit now.\n");
                 break;
         }
     }
 }
 
 
+static void print_wp5_usage(FILE *fp) {
+    fputs(
+        "Usage: wp5 [options]\n"
+        "\n"
+        "Options:\n"
+        "  --socket <path>   Unix socket path for wp5d (overrides WP5D_SOCKET)\n"
+        "  --direct          Emergency root-only direct I2C mode (bypass wp5d)\n"
+        "  --debug           Enable timestamped debug logging\n"
+        "  -h, --help        Show this help message\n"
+        "  -V, --version     Show version\n",
+        fp);
+}
+
+
 /**
- * Main function
+ * Testable entry point for wp5.
  */
-int main(int argc, char *argv[]) {
+int wp5_main_impl(int argc, char *argv[]) {
+    running = true;
+    g_stop_requested = 0;
+    model = MODEL_UNKNOWN;
+    g_direct_mode = false;
+    g_socket_path = NULL;
+    g_fw_major = 0;
+    g_fw_minor = 0;
+    g_has_fw_version = false;
+    g_script_in_use_cached = false;
 
-    if (!acquire_wp5_app_lock()) {
-        printf("Another wp5 instance is already running. Please close it first.\n");
-        return 1;
-    }
-
-    atexit(release_wp5_app_lock);
-    
-    // Process --debug arguments
     bool debug = false;
-    for (int i = 1; i < argc; i ++) {
-        if (strcmp(argv[i], "--debug") == 0) {
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
+            print_wp5_usage(stdout);
+            return 0;
+        } else if (strcmp(argv[i], "-V") == 0 || strcmp(argv[i], "--version") == 0) {
+            printf("wp5 %s\n", SOFTWARE_VERSION_STR);
+            return 0;
+        } else if (strcmp(argv[i], "--direct") == 0) {
+            g_direct_mode = true;
+        } else if (strcmp(argv[i], "--socket") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "Missing argument for --socket\n");
+                return 2;
+            }
+            g_socket_path = argv[++i];
+        } else if (strcmp(argv[i], "--debug") == 0) {
             debug = true;
+        } else {
+            fprintf(stderr, "Unknown option: %s (use --help for usage)\n", argv[i]);
+            return 2;
         }
     }
+
     set_log_mode(debug ? LOG_WITH_TIME : LOG_NONE);
-    
-    // Register signal handler
-    signal(SIGINT, handle_signal);
+
+    if (g_direct_mode) {
+        if (!acquire_wp5_app_lock()) {
+            printf("Another wp5 instance is already running. Please close it first.\n");
+            return 1;
+        }
+    } else {
+        char *ping_json = NULL;
+        Wp5RpcError err;
+        if (wp5rpc_ping(g_socket_path, &ping_json, &err) != 0) {
+            const char *disp_sock = (g_socket_path && *g_socket_path)
+                                        ? g_socket_path
+                                        : wp5rpc_default_socket_path();
+            fprintf(stderr,
+                    "Cannot connect to wp5d at %s. Ensure wp5d.service is running, or use 'sudo wp5 --direct' for direct I2C recovery.\n",
+                    disp_sock);
+            return 1;
+        }
+        const char *fv = NULL; size_t fvl = 0; char *fw_str = NULL;
+        if (wp5_json_obj_get(ping_json, strlen(ping_json), "fw_version", &fv, &fvl) &&
+            wp5_json_parse_string(fv, fvl, &fw_str)) {
+            wp5_parse_fw_str(fw_str);
+            free(fw_str);
+        }
+        free(ping_json);
+    }
+
+    struct sigaction sa, old_sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = handle_signal;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0;
+    sigaction(SIGINT, &sa, &old_sa);
 
     // Print the banner
     printf("================================================================================\n");
@@ -2976,7 +3556,26 @@ int main(int argc, char *argv[]) {
 
     // Main loop
     while (running) {
-        do_info_bar();
+        if (!do_info_bar()) {
+            break;
+        }
         do_main_menu();
     }
+
+    if (g_stop_requested) {
+        printf("\nExit now.\n");
+    }
+
+    sigaction(SIGINT, &old_sa, NULL);
+    if (g_direct_mode) {
+        release_wp5_app_lock();
+    }
+    return 0;
 }
+
+
+#ifndef WP5_TEST_BUILD
+int main(int argc, char *argv[]) {
+    return wp5_main_impl(argc, argv);
+}
+#endif
