@@ -1,0 +1,447 @@
+#define _GNU_SOURCE
+#include <assert.h>
+#include <errno.h>
+#include <grp.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <time.h>
+#include <unistd.h>
+
+#define WP5D_TEST_BUILD
+#include "../wp5d.c"
+#include "tests/mock_wp5.h"
+#include "wp5rpc.h"
+
+static bool approx_eq(float a, float b, float eps) {
+    float d = a - b;
+    return (d < 0.0f ? -d : d) <= eps;
+}
+
+static void set_zone(const char *name) {
+    assert(setenv("TZ", name, 1) == 0);
+    tzset();
+}
+
+static void make_temp_path(char *buf, size_t size, const char *tmpl) {
+    snprintf(buf, size, "%s", tmpl);
+    int fd = mkstemp(buf);
+    assert(fd >= 0);
+    close(fd);
+}
+
+typedef struct {
+    const char *sock_path;
+    const char *pid_path;
+    const char *lock_path;
+    MockWp5 *mock;
+    Wp5dAuthConfig auth;
+    bool has_auth;
+    int tick_ms;
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    bool ready;
+    int rc;
+} ServerThreadArg;
+
+static void on_server_ready(void *ctx) {
+    ServerThreadArg *a = (ServerThreadArg *)ctx;
+    pthread_mutex_lock(&a->mu);
+    a->ready = true;
+    pthread_cond_broadcast(&a->cv);
+    pthread_mutex_unlock(&a->mu);
+}
+
+static void *server_thread_fn(void *arg) {
+    ServerThreadArg *a = (ServerThreadArg *)arg;
+    Wp5dConfig cfg = {
+        .pid_file = a->pid_path,
+        .socket_path = a->sock_path,
+        .tick_interval_ms = a->tick_ms > 0 ? a->tick_ms : 5000,
+        .on_ready_fn = on_server_ready,
+        .ctx = a,
+        .has_auth_override = a->has_auth,
+        .auth_override = a->auth,
+    };
+    char *argv[] = {"wp5d"};
+    a->rc = wp5d_main_impl(1, argv, &cfg);
+    return NULL;
+}
+
+static void start_server(pthread_t *th, ServerThreadArg *a) {
+    pthread_mutex_init(&a->mu, NULL);
+    pthread_cond_init(&a->cv, NULL);
+    a->ready = false;
+    a->rc = -1;
+    assert(pthread_create(th, NULL, server_thread_fn, a) == 0);
+    pthread_mutex_lock(&a->mu);
+    while (!a->ready) {
+        pthread_cond_wait(&a->cv, &a->mu);
+    }
+    pthread_mutex_unlock(&a->mu);
+}
+
+static void stop_server(pthread_t th, ServerThreadArg *a) {
+    wp5d_request_stop();
+    assert(pthread_join(th, NULL) == 0);
+    assert(a->rc == 0);
+    pthread_mutex_destroy(&a->mu);
+    pthread_cond_destroy(&a->cv);
+}
+
+static int connect_raw_unix(const char *sock_path) {
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    assert(fd >= 0);
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", sock_path);
+    assert(connect(fd, (struct sockaddr *)&addr, sizeof(addr)) == 0);
+    return fd;
+}
+
+/* --------------------------------------------------------------------------
+ * Auth override context for testing SO_PEERCRED write-group matrix
+ * -------------------------------------------------------------------------- */
+
+typedef struct {
+    Wp5PeerCred next_cred;
+    uid_t supp_uid;
+    gid_t supp_gid;
+} AuthTestCtx;
+
+static bool override_peer_cred(void *ctx, int client_fd, Wp5PeerCred *out) {
+    (void)client_fd;
+    AuthTestCtx *ac = (AuthTestCtx *)ctx;
+    *out = ac->next_cred;
+    return true;
+}
+
+static bool override_group_member(void *ctx, uid_t uid, gid_t target_gid) {
+    AuthTestCtx *ac = (AuthTestCtx *)ctx;
+    return (uid == ac->supp_uid && target_gid == ac->supp_gid);
+}
+
+/* --------------------------------------------------------------------------
+ * Tests 1-3: Full RPC matrix over live Unix socket
+ * -------------------------------------------------------------------------- */
+
+static void test_full_rpc_lifecycle(const char *sock_path, const char *pid_path, const char *lock_path) {
+    set_zone("Europe/Amsterdam");
+    MockWp5 m;
+    mock_wp5_init(&m);
+    m.lock_file_path = lock_path;
+    m.download_chunk_size = 16;
+    mock_wp5_set_temperature_c(&m, 24.5f);
+    mock_wp5_set_adc(&m, I2C_VUSB_MV_MSB, 5050);
+    mock_wp5_set_adc(&m, I2C_VIN_MV_MSB, 12200);
+    mock_wp5_set_adc(&m, I2C_VOUT_MV_MSB, 5100);
+    mock_wp5_set_adc(&m, I2C_IOUT_MA_MSB, 750);
+    struct tm t = {.tm_year = 2026 - 1900, .tm_mon = 10, .tm_mday = 14,
+                   .tm_hour = 14, .tm_min = 15, .tm_sec = 0, .tm_isdst = 0};
+    m.wall_time_sec = mktime(&t);
+    mock_wp5_set_rtc_from_tm(&m, &t);
+    m.regs[I2C_CONF_DST_OFFSET] = 0;
+    m.regs[I2C_CONF_DST_APPLIED] = 0;
+
+    const char *log_data = "[2026-12-20] Daemon started\n[2026-12-20] Heartbeat OK\n";
+    assert(mock_wp5_add_file_in_dir(&m, DIRECTORY_LOG, "WittyPi5.log",
+                                    (const uint8_t *)log_data, strlen(log_data), false));
+    mock_wp5_install(&m);
+    set_log_mode(LOG_NONE);
+
+    ServerThreadArg arg = {
+        .sock_path = sock_path,
+        .pid_path = pid_path,
+        .lock_path = lock_path,
+        .mock = &m,
+        .tick_ms = 60000, /* Keep tick quiet during client assertions */
+        .has_auth = true,
+        .auth = {.write_group_enabled = false, .write_gid = 0},
+    };
+    /* Allow root override for full functional matrix */
+    AuthTestCtx ac = {.next_cred = {.pid = 1, .uid = 0, .gid = 0}};
+    arg.auth.auth_ctx = &ac;
+    arg.auth.peer_cred_override_fn = override_peer_cred;
+
+    pthread_t th;
+    start_server(&th, &arg);
+
+    Wp5RpcError err;
+    char *json = NULL;
+
+    /* 1. ping + status (cached vs fresh) */
+    assert(wp5rpc_ping(sock_path, &json, &err) == 0);
+    assert(strstr(json, "\"connected\":true") != NULL);
+    free(json);
+
+    assert(wp5rpc_get_status(sock_path, false, &json, &err) == 0);
+    assert(strstr(json, "24.500") != NULL);
+    free(json);
+
+    /* Mutate hardware state; cached status stays 24.500, fresh:true sees 31.250 */
+    mock_wp5_set_temperature_c(&m, 31.25f);
+    assert(wp5rpc_get_status(sock_path, false, &json, &err) == 0);
+    assert(strstr(json, "24.500") != NULL);
+    free(json);
+
+    assert(wp5rpc_get_status(sock_path, true, &json, &err) == 0);
+    assert(strstr(json, "31.250") != NULL);
+    free(json);
+
+    /* 2. config, alarm, dst, rtc */
+    Wp5ConfigValue cv = {.type = WP5_CFG_INT, .int_val = 33};
+    assert(wp5rpc_set_config(sock_path, "power_cut_delay", &cv, &err) == 0);
+    assert(wp5rpc_get_config(sock_path, "power_cut_delay", &json, &err) == 0);
+    assert(strstr(json, "33") != NULL);
+    free(json);
+    assert(wp5rpc_get_config(sock_path, NULL, &json, &err) == 0);
+    assert(strstr(json, "\"power_cut_delay\":33") != NULL);
+    free(json);
+
+    assert(wp5rpc_set_alarm(sock_path, "startup", 20, 7, 15, 0, &err) == 0);
+    assert(wp5rpc_set_alarm(sock_path, "shutdown", 20, 21, 45, 0, &err) == 0);
+    Wp5AlarmState su = {0}, sd = {0};
+    assert(wp5rpc_get_alarms(sock_path, &su, &sd, &err) == 0);
+    assert(su.valid && su.day == 20 && su.hour == 7 && su.minute == 15);
+    assert(sd.valid && sd.day == 20 && sd.hour == 21 && sd.minute == 45);
+    assert(wp5rpc_clear_alarm(sock_path, "both", &err) == 0);
+    assert(wp5rpc_get_alarms(sock_path, &su, &sd, &err) == 0);
+    assert(!su.valid && !sd.valid);
+
+    /* DST set preset, get, disable */
+    assert(wp5rpc_set_dst(sock_path, "cet", NULL, &err) == 0);
+    Wp5DstRule dst_rule = {0};
+    bool dst_applied = true;
+    assert(wp5rpc_get_dst(sock_path, &dst_rule, &dst_applied, &err) == 0);
+    assert(dst_rule.offset_minutes == 60 && !dst_applied);
+    assert(wp5rpc_disable_dst(sock_path, &err) == 0);
+    assert(wp5rpc_get_dst(sock_path, &dst_rule, &dst_applied, &err) == 0);
+    assert(dst_rule.offset_minutes == 0);
+
+    /* RTC get + sync to-rtc + to-sys */
+    assert(wp5rpc_sync_rtc(sock_path, "to-rtc", &err) == 0);
+    DateTime dt = {0};
+    bool rtc_valid = false;
+    assert(wp5rpc_get_rtc(sock_path, &dt, &rtc_valid, &err) == 0);
+    assert(rtc_valid && dt.year == 2026 && dt.month == 11 && dt.day == 14);
+    m.set_clock_called = false;
+    assert(wp5rpc_sync_rtc(sock_path, "to-sys", &err) == 0);
+    assert(m.set_clock_called);
+
+    /* 3. schedule list/upload/activate/download/delete/purge + log.download + admin.exec */
+    const char *script = "BEGIN 2026-01-01 00:00:00\nON M5\nOFF M15\n";
+    assert(wp5rpc_upload_schedule(sock_path, "job1.wpi", (const uint8_t *)script, strlen(script), &err) == 0);
+
+    char **names = NULL;
+    size_t ncount = 0;
+    assert(wp5rpc_list_schedules(sock_path, &names, &ncount, &err) == 0);
+    assert(ncount == 1 && strcmp(names[0], "job1.wpi") == 0);
+    wp5_free_string_list(names, ncount);
+
+    assert(wp5rpc_activate_schedule(sock_path, "job1.wpi", &err) == 0);
+    assert(wp5rpc_delete_schedule(sock_path, "job1.wpi", &err) == -EBUSY);
+    assert(strcmp(err.code, "EBUSY") == 0);
+
+    uint8_t *dl = NULL;
+    size_t dl_len = 0;
+    assert(wp5rpc_download_schedule(sock_path, "job1.wpi", &dl, &dl_len, &err) == 0);
+    assert(dl_len == strlen(script) && memcmp(dl, script, dl_len) == 0);
+    free(dl);
+
+    assert(wp5rpc_purge_schedule(sock_path, &err) == 0);
+    assert(wp5rpc_delete_schedule(sock_path, "job1.wpi", &err) == 0);
+
+    assert(wp5rpc_download_log(sock_path, NULL, &dl, &dl_len, &err) == 0);
+    assert(dl_len == strlen(log_data) && memcmp(dl, log_data, dl_len) == 0);
+    free(dl);
+
+    assert(wp5rpc_exec_admin(sock_path, "sync_conf", &err) == 0);
+
+    /* 5. Robustness: concurrent clients, malformed JSON, unknown method, oversized line, abrupt EOF */
+    int c1 = connect_raw_unix(sock_path);
+    int c2 = connect_raw_unix(sock_path);
+    assert(wp5_proto_write_line(c1, "{not json", 9) == 0);
+    assert(wp5_proto_write_line(c2, "{\"id\":99,\"method\":\"no.such\"}", 28) == 0);
+
+    char *resp = NULL; size_t rlen = 0;
+    assert(wp5_proto_read_line(c1, &resp, &rlen, 4096) == 0);
+    assert(strstr(resp, "\"EINVAL\"") != NULL);
+    free(resp);
+
+    assert(wp5_proto_read_line(c2, &resp, &rlen, 4096) == 0);
+    assert(strstr(resp, "\"ENOSYS\"") != NULL);
+    free(resp);
+
+    /* Abrupt disconnect mid-line on c1 */
+    const char *partial = "{\"id\":100,\"meth";
+    assert(write(c1, partial, strlen(partial)) == (ssize_t)strlen(partial));
+    close(c1);
+    close(c2);
+
+    /* Oversized >64 KiB request returns EMSGSIZE and server stays alive */
+    int c3 = connect_raw_unix(sock_path);
+    size_t big_len = WP5_PROTO_MAX_REQ_BYTES + 100;
+    char *big = (char *)malloc(big_len);
+    assert(big != NULL);
+    memset(big, 'x', big_len);
+    assert(wp5_proto_write_line(c3, big, big_len) == 0);
+    free(big);
+    assert(wp5_proto_read_line(c3, &resp, &rlen, 4096) == 0);
+    assert(strstr(resp, "\"EMSGSIZE\"") != NULL);
+    free(resp);
+    close(c3);
+
+    /* Daemon still serves healthy requests */
+    assert(wp5rpc_ping(sock_path, &json, &err) == 0);
+    free(json);
+
+    /* 6a. wp5d --poweroff / --reboot socket-first delivery while daemon is live */
+    Wp5dConfig cli_cfg = {.socket_path = sock_path, .pid_file = pid_path};
+    char *argv_off[] = {"wp5d", "--poweroff"};
+    assert(wp5d_main_impl(2, argv_off, &cli_cfg) == 0);
+    assert(m.regs[I2C_ADMIN_SHUTDOWN] == ADMIN_RPI_POWERING_OFF);
+
+    char *argv_reb[] = {"wp5d", "--reboot"};
+    assert(wp5d_main_impl(2, argv_reb, &cli_cfg) == 0);
+    assert(m.regs[I2C_ADMIN_SHUTDOWN] == ADMIN_RPI_REBOOTING);
+
+    stop_server(th, &arg);
+    mock_wp5_uninstall();
+
+    /* 6b. wp5d --poweroff / --reboot direct-I2C fallback when socket is gone */
+    mock_wp5_init(&m);
+    m.lock_file_path = lock_path;
+    mock_wp5_install(&m);
+    set_log_mode(LOG_NONE);
+    assert(wp5d_main_impl(2, argv_off, &cli_cfg) == 0);
+    assert(m.regs[I2C_ADMIN_SHUTDOWN] == ADMIN_RPI_POWERING_OFF);
+    assert(wp5d_main_impl(2, argv_reb, &cli_cfg) == 0);
+    assert(m.regs[I2C_ADMIN_SHUTDOWN] == ADMIN_RPI_REBOOTING);
+    mock_wp5_uninstall();
+    (void)approx_eq;
+}
+
+/* --------------------------------------------------------------------------
+ * Test 4: SO_PEERCRED write-group resolution and authorization matrix
+ * -------------------------------------------------------------------------- */
+
+static void test_auth_matrix(const char *sock_path, const char *pid_path, const char *lock_path) {
+    /* Resolve tests */
+    Wp5dAuthConfig resolved = {0};
+    char ebuf[128] = "";
+    assert(wp5d_auth_resolve_write_group("12345", NULL, &resolved, ebuf, sizeof(ebuf)) == 0);
+    assert(resolved.write_group_enabled && resolved.write_gid == 12345);
+
+    struct group *mygr = getgrgid(getgid());
+    if (mygr != NULL) {
+        assert(wp5d_auth_resolve_write_group(mygr->gr_name, NULL, &resolved, ebuf, sizeof(ebuf)) == 0);
+        assert(resolved.write_group_enabled && resolved.write_gid == mygr->gr_gid);
+    }
+
+    assert(wp5d_auth_resolve_write_group("none", "12345", &resolved, ebuf, sizeof(ebuf)) == 0);
+    assert(!resolved.write_group_enabled);
+
+    assert(wp5d_auth_resolve_write_group("wp5_definitely_no_such_group_99", NULL, &resolved, ebuf, sizeof(ebuf)) == -ENOENT);
+    assert(ebuf[0] != '\0');
+
+    /* Live socket auth matrix with write_gid = 12345 */
+    MockWp5 m;
+    mock_wp5_init(&m);
+    m.lock_file_path = lock_path;
+    mock_wp5_install(&m);
+    set_log_mode(LOG_NONE);
+
+    AuthTestCtx ac = {
+        .next_cred = {.pid = 10, .uid = 1000, .gid = 1000},
+        .supp_uid = 1001,
+        .supp_gid = 12345,
+    };
+    ServerThreadArg arg = {
+        .sock_path = sock_path,
+        .pid_path = pid_path,
+        .lock_path = lock_path,
+        .mock = &m,
+        .tick_ms = 60000,
+        .has_auth = true,
+        .auth = {
+            .write_group_enabled = true,
+            .write_gid = 12345,
+            .auth_ctx = &ac,
+            .peer_cred_override_fn = override_peer_cred,
+            .group_member_fn = override_group_member,
+        },
+    };
+    pthread_t th;
+    start_server(&th, &arg);
+
+    Wp5RpcError err;
+    char *json = NULL;
+    Wp5ConfigValue cv = {.type = WP5_CFG_INT, .int_val = 20};
+
+    /* Unprivileged user: read OK, write EACCES */
+    ac.next_cred = (Wp5PeerCred){.pid = 10, .uid = 1000, .gid = 1000};
+    assert(wp5rpc_ping(sock_path, &json, &err) == 0);
+    free(json);
+    assert(wp5rpc_get_status(sock_path, false, &json, &err) == 0);
+    free(json);
+    assert(wp5rpc_set_config(sock_path, "power_cut_delay", &cv, &err) == -EACCES);
+    assert(strcmp(err.code, "EACCES") == 0);
+
+    /* Non-root matching primary GID: write OK */
+    ac.next_cred = (Wp5PeerCred){.pid = 11, .uid = 1002, .gid = 12345};
+    cv.int_val = 21;
+    assert(wp5rpc_set_config(sock_path, "power_cut_delay", &cv, &err) == 0);
+
+    /* Non-root matching supplementary group: write OK */
+    ac.next_cred = (Wp5PeerCred){.pid = 12, .uid = 1001, .gid = 1001};
+    cv.int_val = 22;
+    assert(wp5rpc_set_config(sock_path, "power_cut_delay", &cv, &err) == 0);
+
+    /* Root always succeeds */
+    ac.next_cred = (Wp5PeerCred){.pid = 1, .uid = 0, .gid = 0};
+    cv.int_val = 23;
+    assert(wp5rpc_set_config(sock_path, "power_cut_delay", &cv, &err) == 0);
+
+    stop_server(th, &arg);
+    mock_wp5_uninstall();
+
+    /* Root succeeds even with write_group = none */
+    mock_wp5_init(&m);
+    m.lock_file_path = lock_path;
+    mock_wp5_install(&m);
+    arg.auth.write_group_enabled = false;
+    arg.auth.write_gid = 0;
+    start_server(&th, &arg);
+
+    ac.next_cred = (Wp5PeerCred){.pid = 10, .uid = 1000, .gid = 1000};
+    assert(wp5rpc_set_config(sock_path, "power_cut_delay", &cv, &err) == -EACCES);
+    ac.next_cred = (Wp5PeerCred){.pid = 1, .uid = 0, .gid = 0};
+    assert(wp5rpc_set_config(sock_path, "power_cut_delay", &cv, &err) == 0);
+
+    stop_server(th, &arg);
+    mock_wp5_uninstall();
+}
+
+int main(void) {
+    char sock_path[64], pid_path[64], lock_path[64];
+    make_temp_path(sock_path, sizeof(sock_path), "/tmp/wp5rpc_sock_XXXXXX");
+    unlink(sock_path);
+    make_temp_path(pid_path, sizeof(pid_path), "/tmp/wp5rpc_pid_XXXXXX");
+    make_temp_path(lock_path, sizeof(lock_path), "/tmp/wp5rpc_lock_XXXXXX");
+
+    test_full_rpc_lifecycle(sock_path, pid_path, lock_path);
+    test_auth_matrix(sock_path, pid_path, lock_path);
+
+    unlink(sock_path);
+    unlink(pid_path);
+    unlink(lock_path);
+    puts("All wp5rpc integration tests passed");
+    return 0;
+}
