@@ -35,6 +35,39 @@
 #define ADMIN_STATUS_CLIENT_PENDING     0xFF
 
 static LogMode log_mode = LOG_WITH_TIME;
+static Wp5TestHooks g_test_hooks;
+static bool g_test_hooks_active = false;
+
+#define WP5_DUMMY_TEST_I2C_FD 0x4000
+
+void wp5_set_test_hooks(const Wp5TestHooks *hooks) {
+    if (hooks == NULL) {
+        wp5_reset_test_hooks();
+        return;
+    }
+    g_test_hooks = *hooks;
+    g_test_hooks_active = true;
+}
+
+void wp5_reset_test_hooks(void) {
+    memset(&g_test_hooks, 0, sizeof(g_test_hooks));
+    g_test_hooks_active = false;
+}
+
+static void wp5_sleep_us(unsigned int usec) {
+    if (g_test_hooks_active && g_test_hooks.sleep_us != NULL) {
+        g_test_hooks.sleep_us(g_test_hooks.ctx, usec);
+        return;
+    }
+    usleep(usec);
+}
+
+static time_t wp5_wall_time(void) {
+    if (g_test_hooks_active && g_test_hooks.wall_time != NULL) {
+        return g_test_hooks.wall_time(g_test_hooks.ctx);
+    }
+    return time(NULL);
+}
 
 
 const char *wittypi_models[] = {
@@ -64,6 +97,9 @@ const int action_reasons_count = sizeof(action_reasons) / sizeof(action_reasons[
 
 
 static uint64_t monotonic_ms(void) {
+    if (g_test_hooks_active && g_test_hooks.monotonic_ms != NULL) {
+        return g_test_hooks.monotonic_ms(g_test_hooks.ctx);
+    }
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (uint64_t)ts.tv_sec * 1000ULL +
@@ -76,6 +112,15 @@ static bool i2c_read_register_unlocked(
     uint8_t index,
     uint8_t *value
 ) {
+    if (g_test_hooks_active && g_test_hooks.i2c_read_reg != NULL) {
+        int err_out = 0;
+        bool ok = g_test_hooks.i2c_read_reg(g_test_hooks.ctx, i2c_dev, index, value, &err_out);
+        if (!ok) {
+            errno = err_out ? err_out : EREMOTEIO;
+        }
+        return ok;
+    }
+
     uint8_t read_buffer[1];
     uint8_t read_addr_buffer[1] = { index };
 
@@ -109,6 +154,15 @@ static bool i2c_write_register_unlocked(
     uint8_t index,
     uint8_t value
 ) {
+    if (g_test_hooks_active && g_test_hooks.i2c_write_reg != NULL) {
+        int err_out = 0;
+        bool ok = g_test_hooks.i2c_write_reg(g_test_hooks.ctx, i2c_dev, index, value, &err_out);
+        if (!ok) {
+            errno = err_out ? err_out : EREMOTEIO;
+        }
+        return ok;
+    }
+
     uint8_t buffer[2] = { index, value };
 
     struct i2c_msg msg;
@@ -252,15 +306,18 @@ int lock_file(void) {
         i2c_lock_depth++;
         return i2c_lock_owner_fd;
     }
+    const char *lock_path = (g_test_hooks_active && g_test_hooks.lock_file_path != NULL)
+                                ? g_test_hooks.lock_file_path
+                                : I2C_LOCK;
     mode_t old_umask = umask(0);
-    int lock_fd = open(I2C_LOCK, O_CREAT | O_RDWR, 0666);
+    int lock_fd = open(lock_path, O_CREAT | O_RDWR, 0666);
     int open_errno = errno;
     umask(old_umask);
 
     if (lock_fd < 0) {
         print_log(
             "Failed to open I2C lock file %s: %s\n",
-            I2C_LOCK,
+            lock_path,
             strerror(open_errno)
         );
         return -1;
@@ -304,6 +361,15 @@ void unlock_file(int lock_fd) {
  * @return The handler of the device if open succesfully, -1 otherwise
  */
 int open_i2c_device(void) {
+    if (g_test_hooks_active) {
+        if (g_test_hooks.open_i2c != NULL) {
+            return g_test_hooks.open_i2c(g_test_hooks.ctx);
+        }
+        if (g_test_hooks.i2c_read_reg != NULL || g_test_hooks.i2c_write_reg != NULL) {
+            return WP5_DUMMY_TEST_I2C_FD;
+        }
+    }
+
     int i2c_dev = open(I2C_DEVICE, O_RDWR);
     if (i2c_dev < 0) {
         print_log("Failed to open I2C device.\n");
@@ -386,7 +452,7 @@ int i2c_get_impl(int i2c_dev, uint8_t index, bool validate) {
                 break;
             }
 
-            usleep(I2C_RETRY_DELAY_US);
+            wp5_sleep_us(I2C_RETRY_DELAY_US);
             continue;
         }
 
@@ -440,7 +506,7 @@ int i2c_get_impl(int i2c_dev, uint8_t index, bool validate) {
     }
 
     if (need_to_close) {
-        close(i2c_dev);
+        close_i2c_device(i2c_dev);
     }
 
     return value;
@@ -540,7 +606,7 @@ int i2c_read_stream_util(
 
 done:
     if (need_to_close) {
-        close(i2c_dev);
+        close_i2c_device(i2c_dev);
     }
     return len;
 }
@@ -604,7 +670,7 @@ bool i2c_set_impl(
         }
 
         if (need_to_close) {
-            close(i2c_dev);
+            close_i2c_device(i2c_dev);
         }
 
         return success;
@@ -656,7 +722,7 @@ bool i2c_set_impl(
             if (!write_ok) {
                 last_io_errno = write_errno;
 
-                usleep(I2C_RETRY_DELAY_US);
+                wp5_sleep_us(I2C_RETRY_DELAY_US);
                 continue;
             }
 
@@ -669,7 +735,7 @@ bool i2c_set_impl(
             have_mismatch = false;
             mismatch_count = 0;
 
-            usleep(I2C_WRITE_VALIDATE_DELAY_US);
+            wp5_sleep_us(I2C_WRITE_VALIDATE_DELAY_US);
         }
 
         /*
@@ -702,7 +768,7 @@ bool i2c_set_impl(
             have_mismatch = false;
             mismatch_count = 0;
 
-            usleep(I2C_RETRY_DELAY_US);
+            wp5_sleep_us(I2C_RETRY_DELAY_US);
             continue;
         }
 
@@ -734,7 +800,7 @@ bool i2c_set_impl(
             mismatch_count = 0;
         }
 
-        usleep(I2C_RETRY_DELAY_US);
+        wp5_sleep_us(I2C_RETRY_DELAY_US);
     }
 
     if (!success) {
@@ -766,7 +832,7 @@ bool i2c_set_impl(
     }
 
     if (need_to_close) {
-        close(i2c_dev);
+        close_i2c_device(i2c_dev);
     }
 
     return success;
@@ -818,7 +884,7 @@ int i2c_write_stream_util(int i2c_dev, uint8_t index, uint8_t * buf, int size, u
     }
     len = i + 1;
     if (need_to_close) {
-        close(i2c_dev);
+        close_i2c_device(i2c_dev);
     }
     return len;
 }
@@ -830,6 +896,15 @@ int i2c_write_stream_util(int i2c_dev, uint8_t index, uint8_t * buf, int size, u
  * @param i2c_dev The I2C device handler
  */
 void close_i2c_device(int i2c_dev) {
+    if (g_test_hooks_active) {
+        if (g_test_hooks.close_i2c != NULL) {
+            g_test_hooks.close_i2c(g_test_hooks.ctx, i2c_dev);
+            return;
+        }
+        if (g_test_hooks.i2c_read_reg != NULL || g_test_hooks.i2c_write_reg != NULL) {
+            return;
+        }
+    }
     if (i2c_dev >= 0) {
         close(i2c_dev);
     }
@@ -1014,8 +1089,7 @@ bool get_system_time(DateTime * dt) {
         return false;
     }
 
-    time_t current_time;
-    time(&current_time);
+    time_t current_time = wp5_wall_time();
     struct tm *time_info = localtime(&current_time);
 
     if (time_info != NULL) {
@@ -1094,6 +1168,9 @@ bool is_time_valid(DateTime * dt) {
  * wp5d runs as root, but wp5 is normally launched as a regular user. Retain
  * the previous sudo-based privilege escalation for the interactive program. */
 static bool set_system_clock_absolute(time_t instant) {
+    if (g_test_hooks_active && g_test_hooks.set_system_clock != NULL) {
+        return g_test_hooks.set_system_clock(g_test_hooks.ctx, instant);
+    }
     struct timespec ts = {.tv_sec = instant, .tv_nsec = 0};
     if (clock_settime(CLOCK_REALTIME, &ts) == 0) return true;
     if (errno != EPERM) {
@@ -1174,7 +1251,7 @@ bool wp5_set_voltage_confirm_count(int count) {
  * only when state changes; write time, set state, restore the rule.
  */
 bool system_to_rtc(void) {
-    time_t now = time(NULL);
+    time_t now = wp5_wall_time();
     struct tm local;
     if (now == (time_t)-1 || !localtime_r(&now, &local)) return false;
     if (local.tm_year + 1900 < 2025 || local.tm_year + 1900 > 2099) {
@@ -1318,7 +1395,7 @@ bool wp5_set_dst_settings(const Wp5DstRule *rule) {
     if (rule->offset_minutes == 0)
         return i2c_set(-1, I2C_CONF_DST_OFFSET, 0);
 
-    time_t now = time(NULL);
+    time_t now = wp5_wall_time();
     struct tm local;
     if (now == (time_t)-1 || !localtime_r(&now, &local) ||
         local.tm_year + 1900 < 2025 || local.tm_year + 1900 > 2099)
@@ -1345,14 +1422,14 @@ bool wp5_set_dst_settings(const Wp5DstRule *rule) {
     /* Check both clocks while the whole software-side transaction is locked.
      * Read the firmware's applied-state flag on both sides of the RTC clock
      * snapshot: firmware DST may still change it autonomously. */
-    time_t before = time(NULL);
+    time_t before = wp5_wall_time();
     DateTime rtc_dt;
     if (before == (time_t)-1 || !get_rtc_time(&rtc_dt) ||
         !is_time_valid(&rtc_dt)) {
         print_log("DST configuration refused: unable to read a valid RTC time.\n");
         goto done;
     }
-    time_t after = time(NULL);
+    time_t after = wp5_wall_time();
     int applied_after = i2c_get(dev, I2C_CONF_DST_APPLIED);
     if (applied_after < 0 || applied_after != previous[9]) {
         print_log("DST configuration refused: firmware DST state changed during RTC read.\n");
@@ -1384,7 +1461,7 @@ bool wp5_set_dst_settings(const Wp5DstRule *rule) {
 
     /* Firmware runs independently of the host I2C lock. A transition or
      * system-clock change after validation would make R53 ambiguous. */
-    time_t check_now = time(NULL);
+    time_t check_now = wp5_wall_time();
     struct tm check_local;
     if (check_now == (time_t)-1 || check_now < after || check_now - after > 10 ||
         !localtime_r(&check_now, &check_local) ||
@@ -1403,7 +1480,7 @@ bool wp5_set_dst_settings(const Wp5DstRule *rule) {
 
     /* Do not enable the rule if a DST boundary was crossed while writing.
      * The rollback below restores the old rule without rewriting the clock. */
-    check_now = time(NULL);
+    check_now = wp5_wall_time();
     if (check_now == (time_t)-1 || !localtime_r(&check_now, &check_local) ||
         (check_local.tm_isdst > 0) != currently_dst) {
         print_log("DST boundary crossed during configuration; restoring old rule.\n");
@@ -1804,7 +1881,7 @@ bool run_admin_command_wait(uint16_t psw_cmd, uint8_t *status) {
         if (current != ADMIN_STATUS_BUSY) {
             break;
         }
-        usleep(10000);
+        wp5_sleep_us(10000);
         waited_ms += 10;
     }
 
@@ -1851,7 +1928,7 @@ bool run_admin_command_wait(uint16_t psw_cmd, uint8_t *status) {
             return true;
         }
 
-        usleep(10000);
+        wp5_sleep_us(10000);
         waited_ms += 10;
     }
 

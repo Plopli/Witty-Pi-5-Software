@@ -2,7 +2,9 @@
 #define __WP5LIB_H
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
+#include <time.h>
 #include "wp5dst.h"
 
 #define STRINGIFY(x) #x
@@ -710,6 +712,35 @@ int get_shutdown_reason(void);
  * @return The value if read successfully, -1 otherwise
  */
 int i2c_get_once(int i2c_dev, uint8_t index);
+
+
+/**
+ * Acquire/release the cross-process advisory I2C lock (recursive per thread).
+ */
+int lock_file(void);
+void unlock_file(int lock_fd);
+
+
+/**
+ * Optional test-injection hooks for host-side unit testing without
+ * Raspberry Pi hardware, /var/lock, real sleeps, or OS clock changes.
+ * All callbacks are NULL by default (zero runtime behavior change).
+ */
+typedef struct {
+    void *ctx;
+    bool (*i2c_read_reg)(void *ctx, int i2c_dev, uint8_t reg, uint8_t *value, int *err_out);
+    bool (*i2c_write_reg)(void *ctx, int i2c_dev, uint8_t reg, uint8_t value, int *err_out);
+    int (*open_i2c)(void *ctx);
+    void (*close_i2c)(void *ctx, int i2c_dev);
+    const char *lock_file_path;
+    uint64_t (*monotonic_ms)(void *ctx);
+    void (*sleep_us)(void *ctx, unsigned int usec);
+    time_t (*wall_time)(void *ctx);
+    bool (*set_system_clock)(void *ctx, time_t instant);
+} Wp5TestHooks;
+
+void wp5_set_test_hooks(const Wp5TestHooks *hooks);
+void wp5_reset_test_hooks(void);
 
 
 #endif  /* __WP5LIB_H */
