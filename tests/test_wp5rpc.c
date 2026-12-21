@@ -690,6 +690,90 @@ static void test_log_ext_rpc_and_stock_v18_fallback(const char *sock_path, const
     free(big_log);
 }
 
+static void test_firmware_ota_rpc_e2e_and_auth(const char *sock_path, const char *pid_path, const char *lock_path) {
+    MockWp5 m;
+    mock_wp5_init(&m);
+    m.lock_file_path = lock_path;
+    m.download_chunk_size = 32;
+    mock_wp5_install(&m);
+    set_log_mode(LOG_NONE);
+
+    ServerThreadArg arg = {
+        .sock_path = sock_path,
+        .pid_path = pid_path,
+        .lock_path = lock_path,
+        .mock = &m,
+        .has_auth = true,
+        .tick_ms = 60000,
+    };
+    AuthTestCtx ac = {.next_cred = {.pid = 1, .uid = 1000, .gid = 1000}};
+    arg.auth.auth_ctx = &ac;
+    arg.auth.peer_cred_override_fn = override_peer_cred;
+    pthread_t th;
+    start_server(&th, &arg);
+
+    Wp5RpcError err;
+    Wp5OtaInfo info;
+
+    /* Synthetic valid 2-page TBYB image */
+    const size_t img_size = WP5_OTA_PAGE_SIZE + 512u;
+    uint8_t img[2 * WP5_OTA_PAGE_SIZE];
+    for (size_t i = 0; i < img_size; ++i) img[i] = (uint8_t)((i * 13u + 5u) & 0xFFu);
+    img[0] = 0x00; img[1] = 0x20; img[2] = 0x08; img[3] = 0x20;
+    img[4] = 0x5D; img[5] = 0x01; img[6] = 0x00; img[7] = 0x10;
+    uint32_t words[5] = {
+        WP5_PICOBIN_BLOCK_MARKER_START,
+        (0x9021u << 16) | (1u << 8) | WP5_PICOBIN_ITEM_1BS_IMAGE_TYPE,
+        (1u << 8) | WP5_PICOBIN_ITEM_2BS_LAST,
+        0x0002B514u,
+        WP5_PICOBIN_BLOCK_MARKER_END,
+    };
+    memcpy(img + 0x138u, words, sizeof(words));
+    uint8_t sha[WP5_SHA256_DIGEST_SIZE];
+    char sha_hex[65];
+    wp5_sha256_bytes(img, img_size, sha);
+    wp5_sha256_to_hex(sha, sha_hex);
+
+    /* Unprivileged peer: firmware.info allowed; all 6 mutating OTA RPCs denied with EACCES */
+    assert(wp5rpc_firmware_info(sock_path, &info, NULL, &err) == 0);
+    assert(info.partitioned && info.active_slot == 0 && info.target_slot == 1 && !info.tbyb_pending);
+    assert(wp5rpc_firmware_ota_begin(sock_path, FW_ID_WITTYPI_5, (uint32_t)img_size, sha_hex, true, &err) == -EACCES);
+    assert(wp5rpc_firmware_ota_write_page(sock_path, 0, img, 128, &err) == -EACCES);
+    assert(wp5rpc_firmware_ota_verify(sock_path, &err) == -EACCES);
+    assert(wp5rpc_firmware_ota_apply(sock_path, &err) == -EACCES);
+    assert(wp5rpc_firmware_ota_commit(sock_path, NULL, NULL, &err) == -EACCES);
+    assert(wp5rpc_firmware_ota_abort(sock_path, &err) == -EACCES);
+
+    /* Privileged peer: full E2E OTA lifecycle */
+    ac.next_cred = (Wp5PeerCred){.pid = 1, .uid = 0, .gid = 0};
+    assert(wp5rpc_firmware_ota_begin(sock_path, FW_ID_WITTYPI_5, (uint32_t)img_size, sha_hex, true, &err) == 0);
+    assert(wp5rpc_firmware_ota_write_page(sock_path, 0, img, WP5_OTA_PAGE_SIZE, &err) == 0);
+    assert(wp5rpc_firmware_ota_write_page(sock_path, 1, img + WP5_OTA_PAGE_SIZE, 512u, &err) == 0);
+    assert(wp5rpc_firmware_ota_verify(sock_path, &err) == 0);
+    assert(wp5rpc_firmware_ota_apply(sock_path, &err) == 0);
+
+    assert(wp5rpc_firmware_info(sock_path, &info, NULL, &err) == 0);
+    assert(info.active_slot == 1 && info.target_slot == 0 && info.tbyb_pending);
+
+    assert(wp5rpc_firmware_ota_commit(sock_path, &info, NULL, &err) == 0);
+    assert(info.active_slot == 1 && !info.tbyb_pending);
+
+    /* Abort path */
+    assert(wp5rpc_firmware_ota_begin(sock_path, FW_ID_WITTYPI_5, (uint32_t)img_size, sha_hex, true, &err) == 0);
+    assert(wp5rpc_firmware_ota_abort(sock_path, &err) == 0);
+    assert(wp5rpc_firmware_info(sock_path, &info, NULL, &err) == 0);
+    assert(strcmp(info.ota_state, "idle") == 0);
+
+    /* Pre-OTA firmware (ext_caps = 0x07) returns ENOSYS */
+    m.ext_caps = WP5_CAP_LOG_EXT | WP5_CAP_TRANSFER_EXT | WP5_CAP_TELEMETRY_EXT;
+    assert(wp5rpc_firmware_info(sock_path, &info, NULL, &err) == -ENOSYS);
+    assert(strcmp(err.code, "ENOSYS") == 0);
+    assert(wp5rpc_firmware_ota_begin(sock_path, FW_ID_WITTYPI_5, (uint32_t)img_size, sha_hex, true, &err) == -ENOSYS);
+
+    stop_server(th, &arg);
+    mock_wp5_uninstall();
+}
+
 int main(void) {
     char sock_path[64], pid_path[64], lock_path[64];
     make_temp_path(sock_path, sizeof(sock_path), "/tmp/wp5rpc_sock_XXXXXX");
@@ -701,6 +785,7 @@ int main(void) {
     test_auth_matrix(sock_path, pid_path, lock_path);
     test_large_log_download_256kib(sock_path, pid_path, lock_path);
     test_log_ext_rpc_and_stock_v18_fallback(sock_path, pid_path, lock_path);
+    test_firmware_ota_rpc_e2e_and_auth(sock_path, pid_path, lock_path);
 
     unlink(sock_path);
     unlink(pid_path);

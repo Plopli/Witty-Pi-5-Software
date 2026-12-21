@@ -141,17 +141,19 @@ static void test_method_table(void) {
     static const char *ro[] = {
         "daemon.ping", "status.get", "rtc.get", "alarm.get", "config.get",
         "dst.get", "schedule.list", "schedule.download", "log.download",
-        "log.live", "log.tail",
+        "log.live", "log.tail", "firmware.info",
     };
     static const char *rw[] = {
         "rtc.sync", "alarm.set", "alarm.clear", "config.set", "dst.set",
         "dst.disable", "schedule.upload", "schedule.activate",
         "schedule.delete", "schedule.purge", "log.truncate", "admin.exec",
         "power.notify",
+        "firmware.ota_begin", "firmware.ota_write_page", "firmware.ota_verify",
+        "firmware.ota_apply", "firmware.ota_commit", "firmware.ota_abort",
     };
 
     assert(wp5_proto_method_count() == (sizeof(ro) / sizeof(ro[0])) + (sizeof(rw) / sizeof(rw[0])));
-    assert(wp5_proto_method_count() == 24);
+    assert(wp5_proto_method_count() == 31);
     for (size_t i = 0; i < sizeof(ro) / sizeof(ro[0]); ++i) {
         const Wp5RpcMethodSpec *m = wp5_proto_find_method(ro[i]);
         assert(m != NULL && !m->requires_write);

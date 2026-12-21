@@ -614,3 +614,147 @@ int wp5rpc_notify_power(const char *socket_path, const char *action, Wp5RpcError
     wp5_json_free(&p);
     return rc;
 }
+
+bool wp5rpc_parse_ota_info_json(const char *json, Wp5OtaInfo *out) {
+    if (!json || !out) {
+        return false;
+    }
+    size_t len = strlen(json);
+    if (!wp5_json_validate(json, len) || !wp5_json_is_object(json, len)) {
+        return false;
+    }
+    memset(out, 0, sizeof(*out));
+    out->active_slot = -1;
+    out->target_slot = -1;
+
+    const char *v = NULL;
+    size_t vl = 0;
+    int64_t n = 0;
+    if (!wp5_json_obj_get(json, len, "partitioned", &v, &vl) ||
+        !wp5_json_parse_bool(v, vl, &out->partitioned)) {
+        return false;
+    }
+    if (!wp5_json_obj_get(json, len, "tbyb_pending", &v, &vl) ||
+        !wp5_json_parse_bool(v, vl, &out->tbyb_pending)) {
+        return false;
+    }
+    if (wp5_json_obj_get(json, len, "active_slot", &v, &vl) && wp5_json_parse_int64(v, vl, &n)) {
+        out->active_slot = (int)n;
+    }
+    if (wp5_json_obj_get(json, len, "target_slot", &v, &vl) && wp5_json_parse_int64(v, vl, &n)) {
+        out->target_slot = (int)n;
+    }
+    if (wp5_json_obj_get(json, len, "slot_size", &v, &vl) && wp5_json_parse_int64(v, vl, &n) && n >= 0) {
+        out->slot_size = (uint32_t)n;
+    }
+    if (wp5_json_obj_get(json, len, "product_id", &v, &vl) && wp5_json_parse_int64(v, vl, &n) && n >= 0 && n <= 255) {
+        out->product_id = (uint8_t)n;
+    }
+    if (wp5_json_obj_get(json, len, "written_pages", &v, &vl) && wp5_json_parse_int64(v, vl, &n) && n >= 0) {
+        out->written_pages = (uint16_t)n;
+    }
+    if (wp5_json_obj_get(json, len, "total_pages", &v, &vl) && wp5_json_parse_int64(v, vl, &n) && n >= 0) {
+        out->total_pages = (uint16_t)n;
+    }
+    if (wp5_json_obj_get(json, len, "ext_caps", &v, &vl) && wp5_json_parse_int64(v, vl, &n) && n >= 0 && n <= 255) {
+        out->ext_caps = (uint8_t)n;
+    }
+    if (wp5_json_obj_get(json, len, "ota_state", &v, &vl)) {
+        char *s = NULL;
+        if (wp5_json_parse_string(v, vl, &s)) {
+            snprintf(out->ota_state, sizeof(out->ota_state), "%s", s);
+            free(s);
+        }
+    }
+    return true;
+}
+
+int wp5rpc_firmware_info(const char *socket_path, Wp5OtaInfo *out,
+                         char **raw_json_out, Wp5RpcError *err_out) {
+    char *res = NULL;
+    int rc = wp5rpc_call(socket_path, "firmware.info", "{}", WP5RPC_DEFAULT_TIMEOUT_MS, &res, err_out);
+    if (rc != 0) {
+        return rc;
+    }
+    if (out && !wp5rpc_parse_ota_info_json(res, out)) {
+        free(res);
+        set_err(err_out, "EIO", "Invalid firmware.info response", EIO, false);
+        return -EIO;
+    }
+    if (raw_json_out) {
+        *raw_json_out = res;
+    } else {
+        free(res);
+    }
+    return 0;
+}
+
+int wp5rpc_firmware_ota_begin(const char *socket_path, uint8_t product_id,
+                              uint32_t image_size, const char *sha256_hex,
+                              bool require_tbyb, Wp5RpcError *err_out) {
+    if (!sha256_hex) {
+        set_err(err_out, "EINVAL", "Missing sha256_hex", EINVAL, false);
+        return -EINVAL;
+    }
+    Wp5JsonBuf p; wp5_json_init(&p);
+    wp5_json_append_cstr(&p, "{\"product_id\":"); wp5_json_append_int(&p, product_id);
+    wp5_json_append_cstr(&p, ",\"image_size\":"); wp5_json_append_int(&p, image_size);
+    wp5_json_append_cstr(&p, ",\"sha256\":"); wp5_json_append_str(&p, sha256_hex);
+    wp5_json_append_cstr(&p, ",\"require_tbyb\":"); wp5_json_append_bool(&p, require_tbyb);
+    wp5_json_append_cstr(&p, "}");
+    int rc = wp5rpc_call(socket_path, "firmware.ota_begin", p.data, WP5RPC_DEFAULT_TIMEOUT_MS, NULL, err_out);
+    wp5_json_free(&p);
+    return rc;
+}
+
+int wp5rpc_firmware_ota_write_page(const char *socket_path, uint16_t page_index,
+                                   const uint8_t *data, size_t len, Wp5RpcError *err_out) {
+    if (!data || len == 0u || len > WP5_OTA_PAGE_SIZE) {
+        set_err(err_out, "EINVAL", "Invalid OTA page length", EINVAL, false);
+        return -EINVAL;
+    }
+    char *b64 = NULL;
+    size_t b64_len = 0;
+    if (wp5_base64_encode(data, len, &b64, &b64_len) != 0) {
+        set_err(err_out, "ENOMEM", "Base64 encode failed", ENOMEM, false);
+        return -ENOMEM;
+    }
+    Wp5JsonBuf p; wp5_json_init(&p);
+    wp5_json_append_cstr(&p, "{\"page_index\":"); wp5_json_append_int(&p, page_index);
+    wp5_json_append_cstr(&p, ",\"data_b64\":"); wp5_json_append_str_len(&p, b64, b64_len);
+    wp5_json_append_cstr(&p, "}");
+    free(b64);
+    int rc = wp5rpc_call(socket_path, "firmware.ota_write_page", p.data, WP5RPC_OTA_PAGE_TIMEOUT_MS, NULL, err_out);
+    wp5_json_free(&p);
+    return rc;
+}
+
+int wp5rpc_firmware_ota_verify(const char *socket_path, Wp5RpcError *err_out) {
+    return wp5rpc_call(socket_path, "firmware.ota_verify", "{}", WP5RPC_OTA_VERIFY_TIMEOUT_MS, NULL, err_out);
+}
+
+int wp5rpc_firmware_ota_apply(const char *socket_path, Wp5RpcError *err_out) {
+    return wp5rpc_call(socket_path, "firmware.ota_apply", "{}", WP5RPC_DEFAULT_TIMEOUT_MS, NULL, err_out);
+}
+
+int wp5rpc_firmware_ota_commit(const char *socket_path, Wp5OtaInfo *info_out,
+                               char **raw_json_out, Wp5RpcError *err_out) {
+    char *res = NULL;
+    int rc = wp5rpc_call(socket_path, "firmware.ota_commit", "{}", WP5RPC_DEFAULT_TIMEOUT_MS, &res, err_out);
+    if (rc != 0) {
+        return rc;
+    }
+    if (info_out) {
+        (void)wp5rpc_parse_ota_info_json(res, info_out);
+    }
+    if (raw_json_out) {
+        *raw_json_out = res;
+    } else {
+        free(res);
+    }
+    return 0;
+}
+
+int wp5rpc_firmware_ota_abort(const char *socket_path, Wp5RpcError *err_out) {
+    return wp5rpc_call(socket_path, "firmware.ota_abort", "{}", WP5RPC_DEFAULT_TIMEOUT_MS, NULL, err_out);
+}

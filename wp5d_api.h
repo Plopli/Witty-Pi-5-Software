@@ -17,6 +17,8 @@
 #define WP5D_DEFAULT_RTC_SYNC_INTERVAL_SEC   21600
 #define WP5D_DEFAULT_RTC_DRIFT_THRESHOLD_SEC 2
 #define WP5D_RTC_SYNC_RETRY_BACKOFF_MS       60000
+#define WP5D_OTA_INACTIVITY_TIMEOUT_MS       65000ULL
+#define WP5D_OTA_REBOOT_GRACE_MS             2000ULL
 
 typedef struct {
     pid_t pid;
@@ -71,6 +73,11 @@ typedef struct {
     int64_t last_rtc_sync_epoch;
     uint64_t last_drift_check_mono_ms;
     uint64_t next_retry_mono_ms;
+
+    /* Live I2C OTA state */
+    bool ota_active;
+    uint64_t ota_last_rpc_mono_ms;
+    uint64_t ota_reboot_grace_until_ms;
 } Wp5dRuntime;
 
 bool wp5d_is_system_clock_synced(void);

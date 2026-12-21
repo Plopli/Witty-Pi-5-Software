@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "wp5d_api.h"
+#include "wp5ota.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -460,6 +461,20 @@ static bool parse_dst_spec_obj(const char *obj, size_t len, bool fixed, Wp5DstTi
         out->minute = (uint8_t)n;
     }
     return true;
+}
+
+static void append_ota_info(Wp5JsonBuf *out, const Wp5OtaInfo *info) {
+    wp5_json_append_cstr(out, "{\"partitioned\":"); wp5_json_append_bool(out, info->partitioned);
+    wp5_json_append_cstr(out, ",\"active_slot\":"); wp5_json_append_int(out, info->active_slot);
+    wp5_json_append_cstr(out, ",\"target_slot\":"); wp5_json_append_int(out, info->target_slot);
+    wp5_json_append_cstr(out, ",\"tbyb_pending\":"); wp5_json_append_bool(out, info->tbyb_pending);
+    wp5_json_append_cstr(out, ",\"slot_size\":"); wp5_json_append_int(out, (int64_t)info->slot_size);
+    wp5_json_append_cstr(out, ",\"product_id\":"); wp5_json_append_int(out, info->product_id);
+    wp5_json_append_cstr(out, ",\"ota_state\":"); wp5_json_append_str(out, info->ota_state);
+    wp5_json_append_cstr(out, ",\"written_pages\":"); wp5_json_append_int(out, info->written_pages);
+    wp5_json_append_cstr(out, ",\"total_pages\":"); wp5_json_append_int(out, info->total_pages);
+    wp5_json_append_cstr(out, ",\"ext_caps\":"); wp5_json_append_int(out, info->ext_caps);
+    wp5_json_append_cstr(out, "}");
 }
 
 static void build_err_from_rc(Wp5JsonBuf *out, const char *id_raw, size_t id_len, int rc, const char *msg) {
@@ -1080,6 +1095,158 @@ int wp5d_api_dispatch_line(const char *line, size_t len, const Wp5dAuthConfig *a
                 end_ok(out);
             }
             free(action);
+        }
+    } else if (strcmp(method, "firmware.info") == 0) {
+        Wp5OtaInfo info;
+        uint8_t st = ADMIN_STATUS_UNKNOWN;
+        int rc = wp5_ota_get_info(dev, &info, &st);
+        if (rc != 0) {
+            build_err_from_rc(out, id_raw, id_len, rc,
+                              admin_err_message(rc, st, "Failed to query firmware OTA info"));
+        } else {
+            begin_ok(out, id_raw, id_len);
+            append_ota_info(out, &info);
+            end_ok(out);
+        }
+    } else if (strcmp(method, "firmware.ota_begin") == 0) {
+        int64_t product_id = -1;
+        int64_t image_size = -1;
+        char *sha_hex = NULL;
+        bool require_tbyb = true;
+        if (!wp5_json_obj_get(params, plen, "product_id", &v, &vl) ||
+            !wp5_json_parse_int64(v, vl, &product_id) || product_id < 0 || product_id > 255) {
+            wp5_proto_build_error(out, id_raw, id_len, "EINVAL", "product_id must be an integer 0..255");
+            free(method); return 0;
+        }
+        if (!wp5_json_obj_get(params, plen, "image_size", &v, &vl) ||
+            !wp5_json_parse_int64(v, vl, &image_size) ||
+            image_size < (int64_t)WP5_OTA_MIN_IMAGE_SIZE ||
+            image_size > (int64_t)WP5_OTA_MAX_IMAGE_SIZE) {
+            wp5_proto_build_error(out, id_raw, id_len, "EINVAL", "image_size out of valid range");
+            free(method); return 0;
+        }
+        if (!wp5_json_obj_get(params, plen, "sha256", &v, &vl) ||
+            !wp5_json_parse_string(v, vl, &sha_hex)) {
+            wp5_proto_build_error(out, id_raw, id_len, "EINVAL", "Missing sha256 hex digest");
+            free(method); return 0;
+        }
+        uint8_t sha[WP5_SHA256_DIGEST_SIZE];
+        if (!wp5_sha256_from_hex(sha_hex, sha)) {
+            free(sha_hex);
+            wp5_proto_build_error(out, id_raw, id_len, "EINVAL", "sha256 must be 64 hex characters");
+            free(method); return 0;
+        }
+        free(sha_hex);
+        if (wp5_json_obj_get(params, plen, "require_tbyb", &v, &vl)) {
+            if (!wp5_json_parse_bool(v, vl, &require_tbyb)) {
+                wp5_proto_build_error(out, id_raw, id_len, "EINVAL", "require_tbyb must be a boolean");
+                free(method); return 0;
+            }
+        }
+        uint8_t st = ADMIN_STATUS_UNKNOWN;
+        int rc = wp5_ota_begin(dev, (uint8_t)product_id, (uint32_t)image_size, sha, require_tbyb, &st);
+        if (rc != 0) {
+            build_err_from_rc(out, id_raw, id_len, rc,
+                              admin_err_message(rc, st, "OTA begin failed"));
+        } else {
+            rt->ota_active = true;
+            rt->ota_last_rpc_mono_ms = wp5d_runtime_mono_ms(rt);
+            begin_ok(out, id_raw, id_len);
+            wp5_json_append_cstr(out, "{\"started\":true}");
+            end_ok(out);
+        }
+    } else if (strcmp(method, "firmware.ota_write_page") == 0) {
+        int64_t page_index = -1;
+        char *data_b64 = NULL;
+        if (!wp5_json_obj_get(params, plen, "page_index", &v, &vl) ||
+            !wp5_json_parse_int64(v, vl, &page_index) || page_index < 0 || page_index > 255) {
+            wp5_proto_build_error(out, id_raw, id_len, "EINVAL", "page_index must be an integer 0..255");
+            free(method); return 0;
+        }
+        if (!wp5_json_obj_get(params, plen, "data_b64", &v, &vl) ||
+            !wp5_json_parse_string(v, vl, &data_b64)) {
+            wp5_proto_build_error(out, id_raw, id_len, "EINVAL", "Missing data_b64");
+            free(method); return 0;
+        }
+        uint8_t *page_data = NULL;
+        size_t page_len = 0;
+        int drc = wp5_base64_decode(data_b64, strlen(data_b64), &page_data, &page_len);
+        free(data_b64);
+        if (drc != 0 || page_len == 0u || page_len > WP5_OTA_PAGE_SIZE) {
+            free(page_data);
+            wp5_proto_build_error(out, id_raw, id_len, "EINVAL", "data_b64 must decode to 1..4096 bytes");
+            free(method); return 0;
+        }
+        uint8_t st = ADMIN_STATUS_UNKNOWN;
+        int rc = wp5_ota_write_page(dev, (uint16_t)page_index, page_data, (uint16_t)page_len, &st);
+        free(page_data);
+        if (rc != 0) {
+            build_err_from_rc(out, id_raw, id_len, rc,
+                              admin_err_message(rc, st, "OTA page write failed"));
+        } else {
+            rt->ota_last_rpc_mono_ms = wp5d_runtime_mono_ms(rt);
+            begin_ok(out, id_raw, id_len);
+            wp5_json_append_cstr(out, "{\"page_index\":"); wp5_json_append_int(out, page_index);
+            wp5_json_append_cstr(out, ",\"bytes\":"); wp5_json_append_int(out, (int64_t)page_len);
+            wp5_json_append_cstr(out, "}");
+            end_ok(out);
+        }
+    } else if (strcmp(method, "firmware.ota_verify") == 0) {
+        rt->ota_last_rpc_mono_ms = wp5d_runtime_mono_ms(rt);
+        uint8_t st = ADMIN_STATUS_UNKNOWN;
+        int rc = wp5_ota_verify(dev, &st);
+        if (rc != 0) {
+            build_err_from_rc(out, id_raw, id_len, rc,
+                              admin_err_message(rc, st, "OTA verify failed"));
+        } else {
+            begin_ok(out, id_raw, id_len);
+            wp5_json_append_cstr(out, "{\"verified\":true}");
+            end_ok(out);
+        }
+    } else if (strcmp(method, "firmware.ota_apply") == 0) {
+        uint8_t st = ADMIN_STATUS_UNKNOWN;
+        int rc = wp5_ota_apply(dev, &st);
+        if (rc != 0) {
+            build_err_from_rc(out, id_raw, id_len, rc,
+                              admin_err_message(rc, st, "OTA apply failed"));
+        } else {
+            rt->ota_active = false;
+            rt->ota_reboot_grace_until_ms = wp5d_runtime_mono_ms(rt) + WP5D_OTA_REBOOT_GRACE_MS;
+            rt->has_cached_status = false;
+            begin_ok(out, id_raw, id_len);
+            wp5_json_append_cstr(out, "{\"applied\":true}");
+            end_ok(out);
+        }
+    } else if (strcmp(method, "firmware.ota_commit") == 0) {
+        uint8_t st = ADMIN_STATUS_UNKNOWN;
+        int rc = wp5_ota_commit(dev, &st);
+        if (rc != 0) {
+            build_err_from_rc(out, id_raw, id_len, rc,
+                              admin_err_message(rc, st, "OTA commit failed"));
+        } else {
+            rt->ota_active = false;
+            rt->has_cached_status = false;
+            Wp5OtaInfo info;
+            uint8_t ist = ADMIN_STATUS_UNKNOWN;
+            begin_ok(out, id_raw, id_len);
+            if (wp5_ota_get_info(dev, &info, &ist) == 0) {
+                append_ota_info(out, &info);
+            } else {
+                wp5_json_append_cstr(out, "{\"committed\":true}");
+            }
+            end_ok(out);
+        }
+    } else if (strcmp(method, "firmware.ota_abort") == 0) {
+        uint8_t st = ADMIN_STATUS_UNKNOWN;
+        int rc = wp5_ota_abort(dev, &st);
+        rt->ota_active = false;
+        if (rc != 0) {
+            build_err_from_rc(out, id_raw, id_len, rc,
+                              admin_err_message(rc, st, "OTA abort failed"));
+        } else {
+            begin_ok(out, id_raw, id_len);
+            wp5_json_append_cstr(out, "{\"aborted\":true}");
+            end_ok(out);
         }
     }
 

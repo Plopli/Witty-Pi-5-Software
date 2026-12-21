@@ -326,6 +326,20 @@ static void evaluate_ntp_rtc_sync(Wp5dRuntime *rt, time_t now_wall, uint64_t now
 static void run_hardware_tick(Wp5dRuntime *rt, bool *should_exit) {
     *should_exit = false;
 
+    uint64_t tick_mono = wp5d_runtime_mono_ms(rt);
+    if (rt->ota_active && tick_mono >= rt->ota_last_rpc_mono_ms &&
+        (tick_mono - rt->ota_last_rpc_mono_ms) >= WP5D_OTA_INACTIVITY_TIMEOUT_MS) {
+        rt->ota_active = false;
+        print_log("OTA inactivity timeout reached; resuming periodic background sync.\n");
+    }
+    if (rt->ota_reboot_grace_until_ms > 0) {
+        if (tick_mono < rt->ota_reboot_grace_until_ms) {
+            return;
+        }
+        rt->ota_reboot_grace_until_ms = 0;
+        rt->has_cached_status = false;
+    }
+
     if (rt->i2c_dev < 0) {
         rt->i2c_dev = open_i2c_device();
         if (rt->i2c_dev < 0) {
@@ -370,7 +384,7 @@ static void run_hardware_tick(Wp5dRuntime *rt, bool *should_exit) {
     }
 
     /* Post-NTP catch-up and periodic drift checks on subsequent ticks */
-    if (!just_connected) {
+    if (!just_connected && !rt->ota_active) {
         time_t now_wall = wp5d_runtime_wall_time(rt);
         uint64_t now_mono = wp5d_runtime_mono_ms(rt);
         bool ntp_synced = wp5d_runtime_is_ntp_synced(rt);

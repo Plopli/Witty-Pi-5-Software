@@ -875,6 +875,7 @@ static const Wp5RpcMethodSpec g_methods[] = {
     {"log.download",      false},
     {"log.live",          false},
     {"log.tail",          false},
+    {"firmware.info",     false},
     /* Mutating */
     {"rtc.sync",          true},
     {"alarm.set",         true},
@@ -889,6 +890,12 @@ static const Wp5RpcMethodSpec g_methods[] = {
     {"log.truncate",      true},
     {"admin.exec",        true},
     {"power.notify",      true},
+    {"firmware.ota_begin",      true},
+    {"firmware.ota_write_page", true},
+    {"firmware.ota_verify",     true},
+    {"firmware.ota_apply",      true},
+    {"firmware.ota_commit",     true},
+    {"firmware.ota_abort",      true},
 };
 
 static const size_t g_method_count = sizeof(g_methods) / sizeof(g_methods[0]);
