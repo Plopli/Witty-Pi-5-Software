@@ -501,6 +501,23 @@ static const char *admin_err_message(int rc, uint8_t st, const char *fallback) {
     return fallback ? fallback : "I2C transfer failed";
 }
 
+static void refresh_cached_status_if_stale(Wp5dRuntime *rt, int dev) {
+    if (!rt) return;
+    if (rt->has_cached_status && rt->cached_status.has_fw_version &&
+        rt->cur_model > MODEL_UNKNOWN) {
+        return;
+    }
+    Wp5StatusSnapshot snap;
+    if (wp5_read_status(dev, &snap) == 0) {
+        rt->cached_status = snap;
+        rt->has_cached_status = true;
+        if (snap.model > MODEL_UNKNOWN) {
+            rt->cur_model = snap.model;
+        }
+        rt->ota_reboot_grace_until_ms = 0;
+    }
+}
+
 int wp5d_api_dispatch_line(const char *line, size_t len, const Wp5dAuthConfig *auth,
                            const Wp5PeerCred *cred, Wp5dRuntime *rt, Wp5JsonBuf *out) {
     if (!line || !rt || !out) return -EINVAL;
@@ -1104,6 +1121,7 @@ int wp5d_api_dispatch_line(const char *line, size_t len, const Wp5dAuthConfig *a
             build_err_from_rc(out, id_raw, id_len, rc,
                               admin_err_message(rc, st, "Failed to query firmware OTA info"));
         } else {
+            refresh_cached_status_if_stale(rt, dev);
             begin_ok(out, id_raw, id_len);
             append_ota_info(out, &info);
             end_ok(out);
@@ -1228,8 +1246,10 @@ int wp5d_api_dispatch_line(const char *line, size_t len, const Wp5dAuthConfig *a
             rt->has_cached_status = false;
             Wp5OtaInfo info;
             uint8_t ist = ADMIN_STATUS_UNKNOWN;
+            bool got_info = (wp5_ota_get_info(dev, &info, &ist) == 0);
+            refresh_cached_status_if_stale(rt, dev);
             begin_ok(out, id_raw, id_len);
-            if (wp5_ota_get_info(dev, &info, &ist) == 0) {
+            if (got_info) {
                 append_ota_info(out, &info);
             } else {
                 wp5_json_append_cstr(out, "{\"committed\":true}");

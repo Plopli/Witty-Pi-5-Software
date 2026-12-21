@@ -755,8 +755,20 @@ static void test_firmware_ota_rpc_e2e_and_auth(const char *sock_path, const char
     assert(wp5rpc_firmware_info(sock_path, &info, NULL, &err) == 0);
     assert(info.active_slot == 1 && info.target_slot == 0 && info.tbyb_pending);
 
+    char *ping_json = NULL;
+    Wp5PingResult pr;
+    assert(wp5rpc_ping(sock_path, &ping_json, &err) == 0);
+    assert(wp5rpc_parse_ping_json(ping_json, &pr) && pr.has_fw_version && strcmp(pr.fw_version, "1.8") == 0);
+    free(ping_json);
+    ping_json = NULL;
+
     assert(wp5rpc_firmware_ota_commit(sock_path, &info, NULL, &err) == 0);
     assert(info.active_slot == 1 && !info.tbyb_pending);
+
+    assert(wp5rpc_ping(sock_path, &ping_json, &err) == 0);
+    assert(wp5rpc_parse_ping_json(ping_json, &pr) && pr.has_fw_version && strcmp(pr.fw_version, "1.8") == 0);
+    free(ping_json);
+    ping_json = NULL;
 
     /* Abort path */
     assert(wp5rpc_firmware_ota_begin(sock_path, FW_ID_WITTYPI_5, (uint32_t)img_size, sha_hex, true, &err) == 0);
