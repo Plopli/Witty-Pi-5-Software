@@ -3,16 +3,20 @@
 #include <errno.h>
 #include <limits.h>
 #include <math.h>
+#include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <time.h>
+#include <unistd.h>
 
 #include "wp5dst.h"
 #include "wp5lib.h"
 #include "wp5ops.h"
+#include "wp5ota.h"
 #include "wp5proto.h"
 #include "wp5rpc.h"
 
@@ -104,6 +108,10 @@ static void print_usage(FILE *fp) {
         "           eeprom_wp_on, eeprom_wp_off, format_disk, load_script,\n"
         "           print_product_info\n"
         "  power notify {poweroff|reboot}\n"
+        "  firmware status\n"
+        "  firmware update <image.bin|image.uf2> [--allow-non-tbyb] [--stage-only] [--no-commit]\n"
+        "  firmware commit\n"
+        "  firmware abort\n"
         "\n"
         "Exit codes:\n"
         "  0  Success\n"
@@ -1051,6 +1059,378 @@ static int cmd_power(const CtlOpts *opts, int argc, char **argv) {
     return WP5CTL_EXIT_OK;
 }
 
+static volatile sig_atomic_t g_ota_interrupted = 0;
+
+static void ota_sig_handler(int sig) {
+    (void)sig;
+    g_ota_interrupted = 1;
+}
+
+static uint64_t ctl_mono_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)ts.tv_nsec / 1000000ULL;
+}
+
+static const char *slot_label(int slot) {
+    if (slot == 0) return "A (0)";
+    if (slot == 1) return "B (1)";
+    return "none";
+}
+
+static const char *product_id_name(uint8_t pid) {
+    if (pid == FW_ID_WITTYPI_5) return "Witty Pi 5 HAT+";
+    if (pid == FW_ID_WITTYPI_5_MINI) return "Witty Pi 5 Mini";
+    if (pid == FW_ID_WITTYPI_5_L3V7) return "Witty Pi 5 L3V7";
+    return "Unknown";
+}
+
+static int cmd_firmware_status(const CtlOpts *opts) {
+    Wp5OtaInfo info;
+    char *raw = NULL;
+    Wp5RpcError err;
+    int rc = wp5rpc_firmware_info(opts->sock_path, &info, &raw, &err);
+    if (rc != 0) {
+        return emit_rpc_error(opts, &err);
+    }
+
+    char fw_ver[32] = "";
+    char *ping_raw = NULL;
+    Wp5RpcError perr;
+    if (wp5rpc_ping(opts->sock_path, &ping_raw, &perr) == 0) {
+        Wp5PingResult pr;
+        if (wp5rpc_parse_ping_json(ping_raw, &pr) && pr.has_fw_version) {
+            snprintf(fw_ver, sizeof(fw_ver), "%s", pr.fw_version);
+        }
+        free(ping_raw);
+    }
+
+    if (opts->json_mode) {
+        fprintf(opts->out, "%s\n", raw);
+    } else {
+        fprintf(opts->out, "Partitioned:      %s\n", info.partitioned ? "yes" : "no");
+        fprintf(opts->out, "Active slot:      %s\n", slot_label(info.active_slot));
+        fprintf(opts->out, "Target slot:      %s\n", slot_label(info.target_slot));
+        fprintf(opts->out, "TBYB pending:     %s\n", info.tbyb_pending ? "yes" : "no");
+        fprintf(opts->out, "Slot size:        %u KiB (%u bytes)\n",
+                (unsigned int)(info.slot_size / 1024u), (unsigned int)info.slot_size);
+        fprintf(opts->out, "Product ID:       0x%02X (%s)\n",
+                (unsigned int)info.product_id, product_id_name(info.product_id));
+        if (fw_ver[0]) {
+            fprintf(opts->out, "Firmware version: %s\n", fw_ver);
+        }
+        fprintf(opts->out, "OTA state:        %s", info.ota_state[0] ? info.ota_state : "idle");
+        if (info.total_pages > 0) {
+            fprintf(opts->out, " (%u/%u pages)", (unsigned int)info.written_pages, (unsigned int)info.total_pages);
+        }
+        fputc('\n', opts->out);
+    }
+
+    free(raw);
+    return WP5CTL_EXIT_OK;
+}
+
+static int cmd_firmware_commit(const CtlOpts *opts) {
+    Wp5OtaInfo info;
+    char *raw = NULL;
+    Wp5RpcError err;
+    int rc = wp5rpc_firmware_ota_commit(opts->sock_path, &info, &raw, &err);
+    if (rc != 0) {
+        return emit_rpc_error(opts, &err);
+    }
+    if (opts->json_mode) {
+        fprintf(opts->out, "%s\n", raw);
+    } else {
+        fprintf(opts->out, "OTA firmware committed (active slot %s, TBYB pending: %s).\n",
+                slot_label(info.active_slot), info.tbyb_pending ? "yes" : "no");
+    }
+    free(raw);
+    return WP5CTL_EXIT_OK;
+}
+
+static int cmd_firmware_abort(const CtlOpts *opts) {
+    Wp5RpcError err;
+    int rc = wp5rpc_firmware_ota_abort(opts->sock_path, &err);
+    if (rc != 0) {
+        return emit_rpc_error(opts, &err);
+    }
+    if (opts->json_mode) {
+        fputs("{\"aborted\":true}\n", opts->out);
+    } else {
+        fputs("OTA session aborted.\n", opts->out);
+    }
+    return WP5CTL_EXIT_OK;
+}
+
+static int cmd_firmware_update(const CtlOpts *opts, int argc, char **argv) {
+    const char *image_path = NULL;
+    bool allow_non_tbyb = false;
+    bool stage_only = false;
+    bool no_commit = false;
+
+    for (int i = 0; i < argc; ++i) {
+        if (strcmp(argv[i], "--allow-non-tbyb") == 0) {
+            allow_non_tbyb = true;
+        } else if (strcmp(argv[i], "--stage-only") == 0) {
+            stage_only = true;
+        } else if (strcmp(argv[i], "--no-commit") == 0) {
+            no_commit = true;
+        } else if (!image_path && argv[i][0] != '-') {
+            image_path = argv[i];
+        } else {
+            return emit_local_error(opts, "EINVAL",
+                "Usage: wp5ctl firmware update <image.bin|image.uf2> [--allow-non-tbyb] [--stage-only] [--no-commit]",
+                WP5CTL_EXIT_USAGE);
+        }
+    }
+    if (!image_path) {
+        return emit_local_error(opts, "EINVAL",
+            "Usage: wp5ctl firmware update <image.bin|image.uf2> [--allow-non-tbyb] [--stage-only] [--no-commit]",
+            WP5CTL_EXIT_USAGE);
+    }
+
+    uint64_t t_start_ms = ctl_mono_ms();
+    Wp5OtaImage img;
+    char img_err[256] = "";
+    if (wp5_ota_load_image(image_path, &img, img_err, sizeof(img_err)) != 0) {
+        return emit_local_error(opts, "EINVAL", img_err[0] ? img_err : "Invalid firmware image", WP5CTL_EXIT_ERROR);
+    }
+
+    if (!img.is_tbyb && !allow_non_tbyb) {
+        wp5_ota_free_image(&img);
+        return emit_local_error(opts, "EINVAL",
+            "Image does not have the RP2350 TBYB flag set (use an *_ota.bin/*.uf2 image, or pass --allow-non-tbyb)",
+            WP5CTL_EXIT_ERROR);
+    }
+
+    Wp5OtaInfo info;
+    Wp5RpcError err;
+    if (wp5rpc_firmware_info(opts->sock_path, &info, NULL, &err) != 0) {
+        wp5_ota_free_image(&img);
+        return emit_rpc_error(opts, &err);
+    }
+    if (!info.partitioned) {
+        wp5_ota_free_image(&img);
+        return emit_local_error(opts, "EINVAL",
+            "Device flash is not A/B partitioned; flash factory UF2 via USB BOOTSEL first",
+            WP5CTL_EXIT_ERROR);
+    }
+    if (info.tbyb_pending) {
+        wp5_ota_free_image(&img);
+        return emit_local_error(opts, "EBUSY",
+            "Current TBYB boot is uncommitted; run 'wp5ctl firmware commit' or wait for rollback first",
+            WP5CTL_EXIT_ERROR);
+    }
+    if (img.size > info.slot_size) {
+        wp5_ota_free_image(&img);
+        return emit_local_error(opts, "EMSGSIZE",
+            "Firmware image exceeds device A/B slot size",
+            WP5CTL_EXIT_ERROR);
+    }
+    if (img.detected_product_id != 0u && img.detected_product_id != info.product_id) {
+        char msg[192];
+        snprintf(msg, sizeof(msg),
+                 "Refusing to flash %s image (0x%02X) onto %s (0x%02X)",
+                 product_id_name(img.detected_product_id), (unsigned int)img.detected_product_id,
+                 product_id_name(info.product_id), (unsigned int)info.product_id);
+        wp5_ota_free_image(&img);
+        return emit_local_error(opts, "EINVAL", msg, WP5CTL_EXIT_ERROR);
+    }
+
+    g_ota_interrupted = 0;
+    struct sigaction sa_new, sa_old_int, sa_old_term;
+    memset(&sa_new, 0, sizeof(sa_new));
+    sa_new.sa_handler = ota_sig_handler;
+    sigemptyset(&sa_new.sa_mask);
+    sigaction(SIGINT, &sa_new, &sa_old_int);
+    sigaction(SIGTERM, &sa_new, &sa_old_term);
+
+    int rc = wp5rpc_firmware_ota_begin(opts->sock_path, info.product_id, (uint32_t)img.size,
+                                       img.sha256_hex, !allow_non_tbyb, &err);
+    if (rc != 0) {
+        sigaction(SIGINT, &sa_old_int, NULL);
+        sigaction(SIGTERM, &sa_old_term, NULL);
+        wp5_ota_free_image(&img);
+        return emit_rpc_error(opts, &err);
+    }
+
+    uint16_t total_pages = (uint16_t)((img.size + WP5_OTA_PAGE_SIZE - 1u) / WP5_OTA_PAGE_SIZE);
+    for (uint16_t p = 0u; p < total_pages; ++p) {
+        if (g_ota_interrupted) {
+            Wp5RpcError aerr;
+            (void)wp5rpc_firmware_ota_abort(opts->sock_path, &aerr);
+            sigaction(SIGINT, &sa_old_int, NULL);
+            sigaction(SIGTERM, &sa_old_term, NULL);
+            wp5_ota_free_image(&img);
+            return emit_local_error(opts, "EINTR", "OTA interrupted; session aborted cleanly", WP5CTL_EXIT_ERROR);
+        }
+        size_t off = (size_t)p * WP5_OTA_PAGE_SIZE;
+        size_t rem = img.size - off;
+        size_t plen = (rem > WP5_OTA_PAGE_SIZE) ? WP5_OTA_PAGE_SIZE : rem;
+
+        if (!opts->json_mode) {
+            fprintf(opts->err, "\rUploading page %u/%u (%zu/%zu bytes)...",
+                    (unsigned int)(p + 1u), (unsigned int)total_pages, off + plen, img.size);
+            fflush(opts->err);
+        }
+
+        rc = wp5rpc_firmware_ota_write_page(opts->sock_path, p, img.data + off, plen, &err);
+        if (rc != 0) {
+            if (!opts->json_mode) fputc('\n', opts->err);
+            Wp5RpcError aerr;
+            (void)wp5rpc_firmware_ota_abort(opts->sock_path, &aerr);
+            sigaction(SIGINT, &sa_old_int, NULL);
+            sigaction(SIGTERM, &sa_old_term, NULL);
+            wp5_ota_free_image(&img);
+            return emit_rpc_error(opts, &err);
+        }
+    }
+    if (!opts->json_mode) fputc('\n', opts->err);
+
+    rc = wp5rpc_firmware_ota_verify(opts->sock_path, &err);
+    if (rc != 0) {
+        Wp5RpcError aerr;
+        (void)wp5rpc_firmware_ota_abort(opts->sock_path, &aerr);
+        sigaction(SIGINT, &sa_old_int, NULL);
+        sigaction(SIGTERM, &sa_old_term, NULL);
+        wp5_ota_free_image(&img);
+        return emit_rpc_error(opts, &err);
+    }
+
+    sigaction(SIGINT, &sa_old_int, NULL);
+    sigaction(SIGTERM, &sa_old_term, NULL);
+
+    if (stage_only) {
+        if (opts->json_mode) {
+            Wp5JsonBuf jb; wp5_json_init(&jb);
+            wp5_json_append_cstr(&jb, "{\"staged\":true,\"verified\":true,\"target_slot\":");
+            wp5_json_append_int(&jb, info.target_slot);
+            wp5_json_append_cstr(&jb, ",\"bytes\":"); wp5_json_append_int(&jb, (int64_t)img.size);
+            wp5_json_append_cstr(&jb, ",\"sha256\":"); wp5_json_append_str(&jb, img.sha256_hex);
+            wp5_json_append_cstr(&jb, "}");
+            if (jb.data) fprintf(opts->out, "%s\n", jb.data);
+            wp5_json_free(&jb);
+        } else {
+            fprintf(opts->out, "Staged and verified %zu bytes in slot %s (sha256=%s).\n",
+                    img.size, slot_label(info.target_slot), img.sha256_hex);
+        }
+        wp5_ota_free_image(&img);
+        return WP5CTL_EXIT_OK;
+    }
+
+    rc = wp5rpc_firmware_ota_apply(opts->sock_path, &err);
+    if (rc != 0) {
+        wp5_ota_free_image(&img);
+        return emit_rpc_error(opts, &err);
+    }
+
+    /* Wait 500 ms for BootROM warm reboot, then poll up to 10 s for target slot */
+    usleep(500000u);
+    Wp5OtaInfo post_info;
+    memset(&post_info, 0, sizeof(post_info));
+    bool booted_target = false;
+    uint64_t deadline_ms = ctl_mono_ms() + 10000ULL;
+    while (true) {
+        Wp5RpcError ierr;
+        if (wp5rpc_firmware_info(opts->sock_path, &post_info, NULL, &ierr) == 0 &&
+            post_info.active_slot == info.target_slot) {
+            booted_target = true;
+            break;
+        }
+        if (ctl_mono_ms() >= deadline_ms) {
+            break;
+        }
+        usleep(250000u);
+    }
+    if (!booted_target) {
+        wp5_ota_free_image(&img);
+        return emit_local_error(opts, "ETIMEDOUT",
+            "Device did not come up in target slot within 10 s after OTA apply",
+            WP5CTL_EXIT_ERROR);
+    }
+
+    double elapsed_s = (double)(ctl_mono_ms() - t_start_ms) / 1000.0;
+    if (no_commit) {
+        if (opts->json_mode) {
+            Wp5JsonBuf jb; wp5_json_init(&jb);
+            wp5_json_append_cstr(&jb, "{\"ok\":true,\"from_slot\":"); wp5_json_append_int(&jb, info.active_slot);
+            wp5_json_append_cstr(&jb, ",\"to_slot\":"); wp5_json_append_int(&jb, post_info.active_slot);
+            wp5_json_append_cstr(&jb, ",\"bytes\":"); wp5_json_append_int(&jb, (int64_t)img.size);
+            wp5_json_append_cstr(&jb, ",\"sha256\":"); wp5_json_append_str(&jb, img.sha256_hex);
+            wp5_json_append_cstr(&jb, ",\"tbyb_pending\":"); wp5_json_append_bool(&jb, post_info.tbyb_pending);
+            wp5_json_append_cstr(&jb, ",\"committed\":false,\"elapsed_s\":");
+            wp5_json_append_double(&jb, elapsed_s, 2);
+            wp5_json_append_cstr(&jb, "}");
+            if (jb.data) fprintf(opts->out, "%s\n", jb.data);
+            wp5_json_free(&jb);
+        } else {
+            fprintf(opts->out,
+                    "Booted into slot %s (from %s) with TBYB pending. "
+                    "Run 'wp5ctl firmware commit' within ~15 s to keep it, or wait for auto-rollback.\n",
+                    slot_label(post_info.active_slot), slot_label(info.active_slot));
+        }
+        wp5_ota_free_image(&img);
+        return WP5CTL_EXIT_OK;
+    }
+
+    Wp5OtaInfo commit_info;
+    memset(&commit_info, 0, sizeof(commit_info));
+    rc = wp5rpc_firmware_ota_commit(opts->sock_path, &commit_info, NULL, &err);
+    if (rc != 0) {
+        wp5_ota_free_image(&img);
+        return emit_rpc_error(opts, &err);
+    }
+    if (commit_info.tbyb_pending) {
+        wp5_ota_free_image(&img);
+        return emit_local_error(opts, "EIO", "Firmware still reports tbyb_pending=true after commit", WP5CTL_EXIT_ERROR);
+    }
+
+    elapsed_s = (double)(ctl_mono_ms() - t_start_ms) / 1000.0;
+    if (opts->json_mode) {
+        Wp5JsonBuf jb; wp5_json_init(&jb);
+        wp5_json_append_cstr(&jb, "{\"ok\":true,\"from_slot\":"); wp5_json_append_int(&jb, info.active_slot);
+        wp5_json_append_cstr(&jb, ",\"to_slot\":"); wp5_json_append_int(&jb, post_info.active_slot);
+        wp5_json_append_cstr(&jb, ",\"bytes\":"); wp5_json_append_int(&jb, (int64_t)img.size);
+        wp5_json_append_cstr(&jb, ",\"sha256\":"); wp5_json_append_str(&jb, img.sha256_hex);
+        wp5_json_append_cstr(&jb, ",\"committed\":true,\"elapsed_s\":");
+        wp5_json_append_double(&jb, elapsed_s, 2);
+        wp5_json_append_cstr(&jb, "}");
+        if (jb.data) fprintf(opts->out, "%s\n", jb.data);
+        wp5_json_free(&jb);
+    } else {
+        fprintf(opts->out, "OTA complete: %s -> %s (%zu bytes, sha256=%s, committed, %.2fs)\n",
+                slot_label(info.active_slot), slot_label(post_info.active_slot),
+                img.size, img.sha256_hex, elapsed_s);
+    }
+
+    wp5_ota_free_image(&img);
+    return WP5CTL_EXIT_OK;
+}
+
+static int cmd_firmware(const CtlOpts *opts, int argc, char **argv) {
+    if (argc < 1) {
+        return emit_local_error(opts, "EINVAL",
+            "Usage: wp5ctl firmware {status|update <image>|commit|abort}", WP5CTL_EXIT_USAGE);
+    }
+    if (strcmp(argv[0], "status") == 0) {
+        if (argc != 1) return emit_local_error(opts, "EINVAL", "Usage: wp5ctl firmware status", WP5CTL_EXIT_USAGE);
+        return cmd_firmware_status(opts);
+    }
+    if (strcmp(argv[0], "update") == 0) {
+        return cmd_firmware_update(opts, argc - 1, argv + 1);
+    }
+    if (strcmp(argv[0], "commit") == 0) {
+        if (argc != 1) return emit_local_error(opts, "EINVAL", "Usage: wp5ctl firmware commit", WP5CTL_EXIT_USAGE);
+        return cmd_firmware_commit(opts);
+    }
+    if (strcmp(argv[0], "abort") == 0) {
+        if (argc != 1) return emit_local_error(opts, "EINVAL", "Usage: wp5ctl firmware abort", WP5CTL_EXIT_USAGE);
+        return cmd_firmware_abort(opts);
+    }
+    return emit_local_error(opts, "EINVAL",
+        "Usage: wp5ctl firmware {status|update <image>|commit|abort}", WP5CTL_EXIT_USAGE);
+}
+
 int wp5ctl_main_impl(int argc, char *argv[], FILE *out, FILE *err) {
     CtlOpts opts = {
         .sock_path = NULL,
@@ -1111,6 +1491,7 @@ int wp5ctl_main_impl(int argc, char *argv[], FILE *out, FILE *err) {
     if (strcmp(cmd, "log") == 0)      return cmd_log(&opts, sub_argc, sub_argv);
     if (strcmp(cmd, "admin") == 0)    return cmd_admin(&opts, sub_argc, sub_argv);
     if (strcmp(cmd, "power") == 0)    return cmd_power(&opts, sub_argc, sub_argv);
+    if (strcmp(cmd, "firmware") == 0) return cmd_firmware(&opts, sub_argc, sub_argv);
 
     char msg[160];
     snprintf(msg, sizeof(msg), "Unknown command '%s'. Run 'wp5ctl --help' for usage.", cmd);

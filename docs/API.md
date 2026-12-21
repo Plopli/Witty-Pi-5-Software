@@ -57,7 +57,7 @@ Because the socket file mode is `0666`, every local user can connect and invoke 
 ```
 
 - `id` (optional): any JSON value (number, string, null); echoed verbatim in the response.
-- `method` (required): string naming one of the 24 RPC methods below.
+- `method` (required): string naming one of the 31 RPC methods below.
 - `params` (optional): JSON object (or `null` / omitted, treated as `{}`).
 
 ### Success Response
@@ -87,7 +87,7 @@ Because the socket file mode is `0666`, every local user can connect and invoke 
 
 ---
 
-## 4. Method Reference (24 Methods)
+## 4. Method Reference (31 Methods)
 
 ### 4.1 Read-Only Methods (`requires_write = false`, 11 methods)
 
@@ -302,7 +302,7 @@ Precedence: CLI flag > env var > default. Failed `system_to_rtc()` writes or amb
 - Flags (accepted before or after subcommand): `--socket <path>`, `--timeout <ms>` (default `5000` ms fast / `20000` ms slow ops including `log.live` & `log.truncate` / `180000` ms `log.download` & `log.tail`), `--json`, `-h`/`--help`, `-V`/`--version`.
 - Exit codes: **`0`** success, **`1`** RPC/I/O/permission error (`[<CODE>] <message>` on `stderr`, or JSON error with `--json`), **`2`** invalid CLI arguments/usage.
 
-### Subcommands (All 24 RPC Methods)
+### Subcommands (All 31 RPC Methods)
 - `wp5ctl ping` → `daemon.ping`
 - `wp5ctl status [--fresh]` → `status.get` (prints `Telemetry: 3v3=... hw_wdt_reboot=... vin_recoverable=... usb_msc=... failovers=... wdt_resets=...` when `ext_telemetry` is present; omitted on stock v1.8)
 - `wp5ctl rtc get` → `rtc.get`
@@ -330,6 +330,10 @@ Precedence: CLI flag > env var > default. Failed `system_to_rtc()` writes or amb
 - `wp5ctl log truncate` → `log.truncate` (truncates `/log/WittyPi5.log` and removes `.1`; requires write permission)
 - `wp5ctl admin <op>` → `admin.exec` (validates against the 10 ops above)
 - `wp5ctl power notify {poweroff|reboot}` → `power.notify`
+- `wp5ctl firmware status` → `firmware.info` (plus `daemon.ping` for fw version)
+- `wp5ctl firmware update <image.bin|image.uf2> [--allow-non-tbyb] [--stage-only] [--no-commit]` → validates `.bin`/`.uf2` (rejects `absolute` factory/partition-table UF2s, skips RP2350-E10 dummy block, checks `IMAGE_DEF`/TBYB bit and embedded product string vs target board), streams 4 KiB pages via `firmware.ota_begin` → `firmware.ota_write_page` (auto-aborts cleanly on `SIGINT`/`SIGTERM` or error) → `firmware.ota_verify` → `firmware.ota_apply` → polls target slot → `firmware.ota_commit`
+- `wp5ctl firmware commit` → `firmware.ota_commit` (permanent commit via BootROM `explicit_buy`; idempotent)
+- `wp5ctl firmware abort` → `firmware.ota_abort` (cancels active OTA session)
 
 ### Examples
 ```bash
@@ -339,7 +343,23 @@ wp5ctl alarm set startup 15 08:30:00
 wp5ctl dst set custom --offset 60 --begin 3:0:0:02:00 --end 10:0:0:03:00
 wp5ctl schedule upload ./night.wpi --activate
 wp5ctl log download -o ./WittyPi5.log
+wp5ctl firmware status
+wp5ctl firmware update ./wp5fw_hat_plus_ota.uf2
 ```
+
+### Live A/B I2C OTA RPC Methods (`firmware.*`, Requires `WP5_CAP_OTA_EXT` = `0x08`)
+
+On stock v1.8 or pre-OTA extended firmware (`ext_caps = 0x07`), all 7 `firmware.*` methods return `ENOSYS`.
+
+| Method | Auth | Params | Result / Notes |
+| :--- | :--- | :--- | :--- |
+| `firmware.info` | RO | `{}` | `{"partitioned":bool,"active_slot":int,"target_slot":int,"tbyb_pending":bool,"slot_size":int,"product_id":int,"ota_state":str,"written_pages":int,"total_pages":int,"ext_caps":int}` |
+| `firmware.ota_begin` | RW | `{"product_id":0..255,"image_size":256..1011712,"sha256":"<64-hex>","require_tbyb":bool}` | `{"started":true}`. Pauses periodic background RTC sync (`ota_active`, auto-cleared after `65` s inactivity). |
+| `firmware.ota_write_page` | RW | `{"page_index":0..255,"data_b64":"<base64>"}` | `{"page_index":int,"bytes":int}`. Decoded length `1..4096`; up to 3 burst-upload retries per page in `wp5ops`. |
+| `firmware.ota_verify` | RW | `{}` | `{"verified":true}` (`15000` ms default client timeout). |
+| `firmware.ota_apply` | RW | `{}` | `{"applied":true}`. Clears `ota_active` and arms a `2000` ms background-poll grace window across the RP2350 BootROM warm reboot. |
+| `firmware.ota_commit` | RW | `{}` | Updated `firmware.info` JSON (refreshes cached status). |
+| `firmware.ota_abort` | RW | `{}` | `{"aborted":true}`. Clears `ota_active`. |
 
 ---
 

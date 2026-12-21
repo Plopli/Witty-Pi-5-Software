@@ -221,7 +221,7 @@ int main(void) {
     assert(strstr(out, "\"ext_telemetry\":null") != NULL);
     free(out); free(err);
     m.ext_magic = WP5_EXT_MAGIC;
-    m.ext_caps = WP5_CAP_LOG_EXT | WP5_CAP_TRANSFER_EXT | WP5_CAP_TELEMETRY_EXT;
+    m.ext_caps = WP5_CAP_LOG_EXT | WP5_CAP_TRANSFER_EXT | WP5_CAP_TELEMETRY_EXT | WP5_CAP_OTA_EXT;
     m.ext_burst_max = WP5_UPLOAD_BURST_MAX;
 
     /* 2. rtc get/sync, alarm get/set (both forms)/clear */
@@ -414,6 +414,139 @@ int main(void) {
     assert(run_ctl(7, a_cfg_si, &out, &err) == 1);
     assert(strstr(err, "EACCES") != NULL);
     free(out); free(err);
+
+    /* 9. wp5ctl firmware {status|update|commit|abort} */
+    ac.next_cred = (Wp5PeerCred){.pid = 42, .uid = 0, .gid = 0};
+    char *a_fw_st[] = {"wp5ctl", "--socket", sock_path, "firmware", "status"};
+    assert(run_ctl(5, a_fw_st, &out, &err) == 0);
+    assert(strstr(out, "Partitioned:      yes") != NULL);
+    assert(strstr(out, "Active slot:      A (0)") != NULL);
+    assert(strstr(out, "Target slot:      B (1)") != NULL);
+    free(out); free(err);
+
+    char *a_fw_stj[] = {"wp5ctl", "--socket", sock_path, "--json", "firmware", "status"};
+    assert(run_ctl(6, a_fw_stj, &out, &err) == 0);
+    assert(strstr(out, "\"partitioned\":true") != NULL);
+    assert(strstr(out, "\"active_slot\":0") != NULL);
+    free(out); free(err);
+
+    /* Create temporary synthetic firmware image files */
+    char bin_path[64], uf2_path[64], fac_path[64], nontbyb_path[64], mini_path[64];
+    make_temp_path(bin_path, sizeof(bin_path), "/tmp/wp5ctl_fw_XXXXXX");
+    make_temp_path(uf2_path, sizeof(uf2_path), "/tmp/wp5ctl_uf2_XXXXXX");
+    make_temp_path(fac_path, sizeof(fac_path), "/tmp/wp5ctl_fac_XXXXXX");
+    make_temp_path(nontbyb_path, sizeof(nontbyb_path), "/tmp/wp5ctl_nt_XXXXXX");
+    make_temp_path(mini_path, sizeof(mini_path), "/tmp/wp5ctl_mi_XXXXXX");
+
+    uint8_t fw[WP5_OTA_PAGE_SIZE + 512u];
+    for (size_t i = 0; i < sizeof(fw); ++i) fw[i] = (uint8_t)((i * 23u + 11u) & 0xFFu);
+    fw[0] = 0x00; fw[1] = 0x20; fw[2] = 0x08; fw[3] = 0x20;
+    fw[4] = 0x5D; fw[5] = 0x01; fw[6] = 0x00; fw[7] = 0x10;
+    uint32_t imd_tbyb[5] = {
+        WP5_PICOBIN_BLOCK_MARKER_START,
+        (0x9021u << 16) | (1u << 8) | WP5_PICOBIN_ITEM_1BS_IMAGE_TYPE,
+        (1u << 8) | WP5_PICOBIN_ITEM_2BS_LAST, 0x0002B514u, WP5_PICOBIN_BLOCK_MARKER_END,
+    };
+    memcpy(fw + 0x138u, imd_tbyb, sizeof(imd_tbyb));
+    memcpy(fw + 0x180u, "Witty Pi 5 HAT+", 16u);
+    fp = fopen(bin_path, "wb"); assert(fp); assert(fwrite(fw, 1, sizeof(fw), fp) == sizeof(fw)); fclose(fp);
+
+    /* Reject non-TBYB without --allow-non-tbyb */
+    uint32_t imd_notbyb = (0x1021u << 16) | (1u << 8) | WP5_PICOBIN_ITEM_1BS_IMAGE_TYPE;
+    memcpy(fw + 0x13Cu, &imd_notbyb, 4u);
+    fp = fopen(nontbyb_path, "wb"); assert(fp); assert(fwrite(fw, 1, sizeof(fw), fp) == sizeof(fw)); fclose(fp);
+    char *a_fw_nt[] = {"wp5ctl", "--socket", sock_path, "firmware", "update", nontbyb_path};
+    assert(run_ctl(6, a_fw_nt, &out, &err) == 1);
+    assert(strstr(err, "TBYB") != NULL);
+    free(out); free(err);
+
+    /* Reject Mini image on HAT+ */
+    memcpy(fw + 0x138u, imd_tbyb, sizeof(imd_tbyb));
+    memcpy(fw + 0x180u, "Witty Pi 5 Mini", 16u);
+    fp = fopen(mini_path, "wb"); assert(fp); assert(fwrite(fw, 1, sizeof(fw), fp) == sizeof(fw)); fclose(fp);
+    char *a_fw_mi[] = {"wp5ctl", "--socket", sock_path, "firmware", "update", mini_path};
+    assert(run_ctl(6, a_fw_mi, &out, &err) == 1);
+    assert(strstr(err, "Mini") != NULL);
+    free(out); free(err);
+
+    /* Build rp2350-arm-s UF2 (with E10 dummy block) and absolute factory UF2 */
+    memcpy(fw + 0x180u, "Witty Pi 5 HAT+", 16u);
+    size_t nblk = (sizeof(fw) + 255u) / 256u;
+    uint8_t *uf2 = (uint8_t *)calloc(nblk + 1u, 512u); assert(uf2);
+    uint8_t *fac = (uint8_t *)calloc(nblk, 512u); assert(fac);
+    for (int is_fac = 0; is_fac < 2; ++is_fac) {
+        uint8_t *dst = is_fac ? fac : uf2;
+        size_t pos = 0;
+        if (!is_fac) {
+            uint32_t h[8] = {WP5_UF2_MAGIC_START0, WP5_UF2_MAGIC_START1, 0xA000u, WP5_UF2_E10_ERRATA_ADDR, 256u, 0u, 2u, WP5_UF2_FAMILY_ABSOLUTE};
+            memcpy(dst, h, sizeof(h));
+            uint32_t mend = WP5_UF2_MAGIC_END; memcpy(dst + 508u, &mend, 4u);
+            pos += 512u;
+        }
+        for (size_t i = 0; i < nblk; ++i) {
+            size_t off = i * 256u;
+            size_t take = (sizeof(fw) - off < 256u) ? (sizeof(fw) - off) : 256u;
+            uint32_t h[8] = {WP5_UF2_MAGIC_START0, WP5_UF2_MAGIC_START1, WP5_UF2_FLAG_FAMILY_ID_PRESENT,
+                             WP5_XIP_BOOT_BASE + (uint32_t)off, (uint32_t)take, (uint32_t)i, (uint32_t)nblk,
+                             is_fac ? WP5_UF2_FAMILY_ABSOLUTE : WP5_UF2_FAMILY_RP2350_ARM_S};
+            memcpy(dst + pos, h, sizeof(h));
+            memcpy(dst + pos + 32u, fw + off, take);
+            uint32_t mend = WP5_UF2_MAGIC_END; memcpy(dst + pos + 508u, &mend, 4u);
+            pos += 512u;
+        }
+    }
+    fp = fopen(uf2_path, "wb"); assert(fp); assert(fwrite(uf2, 512u, nblk + 1u, fp) == nblk + 1u); fclose(fp);
+    fp = fopen(fac_path, "wb"); assert(fp); assert(fwrite(fac, 512u, nblk, fp) == nblk); fclose(fp);
+    free(uf2); free(fac);
+
+    /* Reject factory UF2 (absolute) */
+    char *a_fw_fac[] = {"wp5ctl", "--socket", sock_path, "firmware", "update", fac_path};
+    assert(run_ctl(6, a_fw_fac, &out, &err) == 1);
+    assert(strstr(err, "BOOTSEL") != NULL);
+    free(out); free(err);
+
+    /* --stage-only + abort */
+    char *a_fw_stg[] = {"wp5ctl", "--socket", sock_path, "--json", "firmware", "update", bin_path, "--stage-only"};
+    assert(run_ctl(8, a_fw_stg, &out, &err) == 0);
+    assert(strstr(out, "\"staged\":true") != NULL && strstr(out, "\"verified\":true") != NULL);
+    free(out); free(err);
+
+    char *a_fw_ab[] = {"wp5ctl", "--socket", sock_path, "firmware", "abort"};
+    assert(run_ctl(5, a_fw_ab, &out, &err) == 0);
+    free(out); free(err);
+
+    /* Full update .bin: Slot A (0) -> Slot B (1) + auto-commit */
+    char *a_fw_up[] = {"wp5ctl", "--socket", sock_path, "--json", "firmware", "update", bin_path};
+    assert(run_ctl(7, a_fw_up, &out, &err) == 0);
+    assert(strstr(out, "\"from_slot\":0") != NULL && strstr(out, "\"to_slot\":1") != NULL && strstr(out, "\"committed\":true") != NULL);
+    free(out); free(err);
+
+    /* --no-commit update .uf2: Slot B (1) -> Slot A (0), then manual commit */
+    char *a_fw_nc[] = {"wp5ctl", "--socket", sock_path, "--json", "firmware", "update", uf2_path, "--no-commit"};
+    assert(run_ctl(8, a_fw_nc, &out, &err) == 0);
+    assert(strstr(out, "\"from_slot\":1") != NULL && strstr(out, "\"to_slot\":0") != NULL && strstr(out, "\"tbyb_pending\":true") != NULL);
+    free(out); free(err);
+
+    /* Unprivileged peer denied on commit and abort */
+    ac.next_cred = (Wp5PeerCred){.pid = 42, .uid = 1000, .gid = 1000};
+    char *a_fw_cm[] = {"wp5ctl", "--socket", sock_path, "firmware", "commit"};
+    assert(run_ctl(5, a_fw_cm, &out, &err) == 1);
+    assert(strstr(err, "EACCES") != NULL);
+    free(out); free(err);
+    assert(run_ctl(5, a_fw_ab, &out, &err) == 1);
+    assert(strstr(err, "EACCES") != NULL);
+    free(out); free(err);
+
+    ac.next_cred = (Wp5PeerCred){.pid = 42, .uid = 0, .gid = 0};
+    assert(run_ctl(5, a_fw_cm, &out, &err) == 0);
+    assert(strstr(out, "TBYB pending: no") != NULL);
+    free(out); free(err);
+
+    unlink(bin_path);
+    unlink(uf2_path);
+    unlink(fac_path);
+    unlink(nontbyb_path);
+    unlink(mini_path);
 
     /* Missing socket fails cleanly with exit 1 */
     char *a_nosock[] = {"wp5ctl", "--socket", "/tmp/does_not_exist_wp5ctl.sock", "ping"};
