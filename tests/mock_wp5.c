@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "tests/mock_wp5.h"
+#include "wp5ota.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -69,7 +70,18 @@ static void prepare_download_chunk(MockWp5 *m) {
     const uint8_t *src = NULL;
     m->active_dl_chunk_start_offset = m->active_dl_offset;
 
-    if (m->active_dl_is_ram) {
+    if (m->active_dl_is_ota_info) {
+        if (m->active_dl_offset < m->ota_info_json_len) {
+            size_t rem = m->ota_info_json_len - m->active_dl_offset;
+            size_t max_c = m->download_chunk_size ? m->download_chunk_size : 64;
+            if (max_c > MOCK_WP5_MAX_FILE_SIZE) max_c = MOCK_WP5_MAX_FILE_SIZE;
+            chunk_len = rem < max_c ? rem : max_c;
+            src = (const uint8_t *)m->ota_info_json + m->active_dl_offset;
+            m->active_dl_offset += chunk_len;
+        } else {
+            m->active_dl_eof_sent = true;
+        }
+    } else if (m->active_dl_is_ram) {
         if (m->active_dl_offset < m->ram_log_len) {
             size_t rem = m->ram_log_len - m->active_dl_offset;
             size_t max_c = m->download_chunk_size ? m->download_chunk_size : 64;
@@ -249,7 +261,7 @@ static uint8_t execute_admin_command(MockWp5 *m, uint16_t psw_cmd) {
         }
 
         case I2C_ADMIN_PWD_CMD_FILE_DOWNLOAD_NEXT: {
-            if (!m->active_dl_is_ram && m->active_dl_file_idx < 0) {
+            if (!m->active_dl_is_ram && !m->active_dl_is_ota_info && m->active_dl_file_idx < 0) {
                 return ADMIN_STATUS_FILE_NOT_FOUND;
             }
             m->active_dl_chunk_num++;
@@ -348,6 +360,184 @@ static uint8_t execute_admin_command(MockWp5 *m, uint16_t psw_cmd) {
                 return ADMIN_STATUS_CANNOT_DELETE_ACTIVE;
             }
             m->files[idx].used = false;
+            return ADMIN_STATUS_OK;
+        }
+
+        case I2C_ADMIN_PWD_CMD_OTA_INFO: {
+            if (m->ext_magic != WP5_EXT_MAGIC || (m->ext_caps & WP5_CAP_OTA_EXT) == 0u) {
+                return ADMIN_STATUS_INVALID_PACKET;
+            }
+            uint16_t written = 0u;
+            for (uint16_t p = 0u; p < m->ota_total_pages && p < 256u; ++p) {
+                if ((m->ota_page_bitmap[p >> 3] & (uint8_t)(1u << (p & 7u))) != 0u) {
+                    written++;
+                }
+            }
+            const char *st = (m->ota_state == 1) ? "receiving" : ((m->ota_state == 2) ? "verified" : "idle");
+            int active = m->ota_partitioned ? m->ota_active_slot : -1;
+            int target = m->ota_partitioned ? (m->ota_active_slot == 0 ? 1 : 0) : -1;
+            uint32_t ssz = m->ota_partitioned ? m->ota_slot_size : 0u;
+            int n = snprintf(m->ota_info_json, sizeof(m->ota_info_json),
+                             "{\"partitioned\":%u,\"active_slot\":%d,\"target_slot\":%d,"
+                             "\"tbyb_pending\":%u,\"slot_size\":%lu,\"product_id\":%u,"
+                             "\"ota_state\":\"%s\",\"written_pages\":%u,\"total_pages\":%u}",
+                             m->ota_partitioned ? 1u : 0u, active, target,
+                             m->ota_tbyb_pending ? 1u : 0u, (unsigned long)ssz,
+                             (unsigned int)m->regs[I2C_FW_ID], st,
+                             (unsigned int)written, (unsigned int)m->ota_total_pages);
+            m->ota_info_json_len = (n > 0 && (size_t)n < sizeof(m->ota_info_json)) ? (size_t)n : 0u;
+            m->active_dl_file_idx = -1;
+            m->active_dl_is_ram = false;
+            m->active_dl_is_ota_info = true;
+            m->active_dl_offset = 0;
+            m->active_dl_eof_sent = false;
+            m->active_dl_chunk_num = 0;
+            prepare_download_chunk(m);
+            return ADMIN_STATUS_OK;
+        }
+
+        case I2C_ADMIN_PWD_CMD_OTA_BEGIN: {
+            if (m->ext_magic != WP5_EXT_MAGIC || (m->ext_caps & WP5_CAP_OTA_EXT) == 0u) {
+                return ADMIN_STATUS_INVALID_PACKET;
+            }
+            size_t len = m->upload_len;
+            uint8_t frame[WP5_OTA_BEGIN_FRAME_SIZE];
+            if (len == WP5_OTA_BEGIN_FRAME_SIZE) {
+                memcpy(frame, m->upload_buf, sizeof(frame));
+            }
+            m->upload_len = 0;
+            m->upload_raw_mode = false;
+            if (len != WP5_OTA_BEGIN_FRAME_SIZE || memcmp(frame, "WOTA", 4u) != 0 ||
+                frame[4] != WP5_OTA_PROTO_VERSION) {
+                return ADMIN_STATUS_INVALID_PACKET;
+            }
+            uint32_t rx_crc = (uint32_t)frame[44] | ((uint32_t)frame[45] << 8) |
+                              ((uint32_t)frame[46] << 16) | ((uint32_t)frame[47] << 24);
+            if (rx_crc != wp5_crc32(frame, 44u)) {
+                return ADMIN_STATUS_INVALID_PACKET;
+            }
+            uint8_t pid = frame[5];
+            uint16_t flags = (uint16_t)frame[6] | ((uint16_t)frame[7] << 8);
+            uint32_t isz = (uint32_t)frame[8] | ((uint32_t)frame[9] << 8) |
+                           ((uint32_t)frame[10] << 16) | ((uint32_t)frame[11] << 24);
+            if (pid != m->regs[I2C_FW_ID] || m->regs[I2C_RPI_STATE] != 2 ||
+                !m->ota_partitioned || m->ota_tbyb_pending || isz < WP5_OTA_MIN_IMAGE_SIZE) {
+                return ADMIN_STATUS_INVALID_PACKET;
+            }
+            if (isz > m->ota_slot_size || isz > MOCK_WP5_OTA_SLOT_CAP) {
+                return ADMIN_STATUS_FILE_TOO_LARGE;
+            }
+            m->ota_state = 1;
+            m->ota_flags = flags;
+            m->ota_image_size = isz;
+            m->ota_total_pages = (uint16_t)((isz + WP5_OTA_PAGE_SIZE - 1u) / WP5_OTA_PAGE_SIZE);
+            memcpy(m->ota_expected_sha256, frame + 12u, 32u);
+            memset(m->ota_page_bitmap, 0, sizeof(m->ota_page_bitmap));
+            memset(m->ota_slot_buf, 0xFF, sizeof(m->ota_slot_buf));
+            return ADMIN_STATUS_OK;
+        }
+
+        case I2C_ADMIN_PWD_CMD_OTA_WRITE_PAGE: {
+            if (m->ext_magic != WP5_EXT_MAGIC || (m->ext_caps & WP5_CAP_OTA_EXT) == 0u ||
+                m->ota_state != 1 || m->upload_len < 9u) {
+                m->upload_len = 0;
+                m->upload_raw_mode = false;
+                return ADMIN_STATUS_INVALID_PACKET;
+            }
+            uint16_t pidx = (uint16_t)m->upload_buf[0] | ((uint16_t)m->upload_buf[1] << 8);
+            uint16_t plen = (uint16_t)m->upload_buf[2] | ((uint16_t)m->upload_buf[3] << 8);
+            size_t ulen = m->upload_len;
+            if (plen == 0u || plen > WP5_OTA_PAGE_SIZE || ulen != (size_t)plen + 8u ||
+                pidx >= m->ota_total_pages) {
+                m->upload_len = 0;
+                m->upload_raw_mode = false;
+                return ADMIN_STATUS_INVALID_PACKET;
+            }
+            uint32_t rx_crc = (uint32_t)m->upload_buf[4u + plen] |
+                              ((uint32_t)m->upload_buf[5u + plen] << 8) |
+                              ((uint32_t)m->upload_buf[6u + plen] << 16) |
+                              ((uint32_t)m->upload_buf[7u + plen] << 24);
+            if (rx_crc != wp5_crc32(m->upload_buf, (size_t)plen + 4u)) {
+                m->upload_len = 0;
+                m->upload_raw_mode = false;
+                return ADMIN_STATUS_INVALID_PACKET;
+            }
+            if (m->fault_ota_page_index == (int)pidx && m->fault_ota_page_remaining > 0u) {
+                m->fault_ota_page_remaining--;
+                m->ota_page_faults_triggered++;
+                m->upload_len = 0;
+                m->upload_raw_mode = false;
+                return ADMIN_STATUS_INVALID_PACKET;
+            }
+            uint32_t off = (uint32_t)pidx * WP5_OTA_PAGE_SIZE;
+            if (off + plen > MOCK_WP5_OTA_SLOT_CAP) {
+                m->upload_len = 0;
+                m->upload_raw_mode = false;
+                return ADMIN_STATUS_IO_ERROR;
+            }
+            memcpy(m->ota_slot_buf + off, m->upload_buf + 4u, plen);
+            m->ota_page_bitmap[pidx >> 3] |= (uint8_t)(1u << (pidx & 7u));
+            m->upload_len = 0;
+            m->upload_raw_mode = false;
+            return ADMIN_STATUS_OK;
+        }
+
+        case I2C_ADMIN_PWD_CMD_OTA_VERIFY: {
+            if (m->ext_magic != WP5_EXT_MAGIC || (m->ext_caps & WP5_CAP_OTA_EXT) == 0u ||
+                m->ota_state != 1) {
+                return ADMIN_STATUS_INVALID_PACKET;
+            }
+            for (uint16_t p = 0u; p < m->ota_total_pages; ++p) {
+                if ((m->ota_page_bitmap[p >> 3] & (uint8_t)(1u << (p & 7u))) == 0u) {
+                    return ADMIN_STATUS_INVALID_PACKET;
+                }
+            }
+            uint8_t digest[WP5_SHA256_DIGEST_SIZE];
+            wp5_sha256_bytes(m->ota_slot_buf, m->ota_image_size, digest);
+            if (memcmp(digest, m->ota_expected_sha256, WP5_SHA256_DIGEST_SIZE) != 0) {
+                return ADMIN_STATUS_INVALID_PACKET;
+            }
+            bool is_tbyb = false;
+            if (!wp5_ota_validate_image_bytes(m->ota_slot_buf, m->ota_image_size, &is_tbyb, NULL, 0)) {
+                return ADMIN_STATUS_INVALID_PACKET;
+            }
+            if ((m->ota_flags & WP5_OTA_FLAG_REQUIRE_TBYB) != 0u && !is_tbyb) {
+                return ADMIN_STATUS_INVALID_PACKET;
+            }
+            m->ota_state = 2;
+            return ADMIN_STATUS_OK;
+        }
+
+        case I2C_ADMIN_PWD_CMD_OTA_APPLY: {
+            if (m->ext_magic != WP5_EXT_MAGIC || (m->ext_caps & WP5_CAP_OTA_EXT) == 0u ||
+                m->ota_state != 2 || m->regs[I2C_RPI_STATE] != 2) {
+                return ADMIN_STATUS_INVALID_PACKET;
+            }
+            m->ota_active_slot = (m->ota_active_slot == 0) ? 1 : 0;
+            m->ota_tbyb_pending = ((m->ota_flags & WP5_OTA_FLAG_REQUIRE_TBYB) != 0u);
+            m->ota_state = 0;
+            m->ota_total_pages = 0;
+            memset(m->ota_page_bitmap, 0, sizeof(m->ota_page_bitmap));
+            return ADMIN_STATUS_OK;
+        }
+
+        case I2C_ADMIN_PWD_CMD_OTA_COMMIT: {
+            if (m->ext_magic != WP5_EXT_MAGIC || (m->ext_caps & WP5_CAP_OTA_EXT) == 0u) {
+                return ADMIN_STATUS_INVALID_PACKET;
+            }
+            m->ota_tbyb_pending = false;
+            return ADMIN_STATUS_OK;
+        }
+
+        case I2C_ADMIN_PWD_CMD_OTA_ABORT: {
+            if (m->ext_magic != WP5_EXT_MAGIC || (m->ext_caps & WP5_CAP_OTA_EXT) == 0u) {
+                return ADMIN_STATUS_INVALID_PACKET;
+            }
+            m->ota_state = 0;
+            m->ota_total_pages = 0;
+            m->upload_len = 0;
+            m->upload_raw_mode = false;
+            memset(m->ota_page_bitmap, 0, sizeof(m->ota_page_bitmap));
             return ADMIN_STATUS_OK;
         }
 
@@ -537,12 +727,14 @@ static bool mock_write_reg(void *ctx, int i2c_dev, uint8_t reg, uint8_t value, i
     }
 
     if (reg == I2C_ADMIN_DIR) {
+        m->upload_len = 0;
+        m->upload_raw_mode = false;
         if (m->regs[I2C_ADMIN_DIR] != value) {
-            m->upload_len = 0;
             m->download_len = 0;
             m->download_pos = 0;
             m->active_dl_file_idx = -1;
             m->active_dl_is_ram = false;
+            m->active_dl_is_ota_info = false;
             m->active_dl_has_staged_chunk = false;
         }
         m->regs[I2C_ADMIN_DIR] = value;
@@ -616,10 +808,20 @@ static int mock_write_block(void *ctx, int i2c_dev, uint8_t reg, const uint8_t *
     if (plen == 0 || plen > m->ext_burst_max || len != (size_t)plen + 1) {
         return -EINVAL;
     }
+    if (m->fault_ota_page_nack && m->ota_state == 1 && m->fault_ota_page_remaining > 0u) {
+        m->fault_ota_page_remaining--;
+        m->ota_page_faults_triggered++;
+        return -ENXIO;
+    }
     m->burst_writes++;
     for (uint8_t i = 0; i < plen; ++i) {
         uint8_t b = buf[1 + i];
-        if (b == PACKET_BEGIN) {
+        if (m->ota_state != 0) {
+            m->upload_raw_mode = true;
+        } else if (!m->upload_raw_mode && m->upload_len == 0 && b != PACKET_BEGIN) {
+            m->upload_raw_mode = true;
+        }
+        if (!m->upload_raw_mode && b == PACKET_BEGIN) {
             m->upload_len = 0;
         }
         if (m->upload_len < MOCK_WP5_BUF_SIZE) {
@@ -677,9 +879,14 @@ void mock_wp5_init(MockWp5 *m) {
     m->active_dl_file_idx = -1;
     m->download_chunk_size = 64;
     m->ext_magic = WP5_EXT_MAGIC;
-    m->ext_caps = WP5_CAP_LOG_EXT | WP5_CAP_TRANSFER_EXT | WP5_CAP_TELEMETRY_EXT;
+    m->ext_caps = WP5_CAP_LOG_EXT | WP5_CAP_TRANSFER_EXT | WP5_CAP_TELEMETRY_EXT | WP5_CAP_OTA_EXT;
     m->ext_burst_max = WP5_UPLOAD_BURST_MAX;
     m->fault_dl_chunk_index = -1;
+    m->ota_partitioned = true;
+    m->ota_active_slot = 0;
+    m->ota_tbyb_pending = false;
+    m->ota_slot_size = WP5_OTA_MAX_IMAGE_SIZE;
+    m->fault_ota_page_index = -1;
     m->read_nack_errno = ENXIO;
     m->write_nack_errno = ENXIO;
     m->nack_window_errno = EREMOTEIO;
@@ -790,6 +997,13 @@ const MockWp5File *mock_wp5_find_file_in_dir(const MockWp5 *m, uint8_t dir, cons
 
 const MockWp5File *mock_wp5_find_file(const MockWp5 *m, const char *name) {
     return mock_wp5_find_file_in_dir(m, DIRECTORY_SCHEDULE, name);
+}
+
+void mock_wp5_ota_simulate_tbyb_rollback(MockWp5 *m) {
+    if (m->ota_tbyb_pending) {
+        m->ota_active_slot = (m->ota_active_slot == 0) ? 1 : 0;
+        m->ota_tbyb_pending = false;
+    }
 }
 
 void mock_wp5_install(MockWp5 *m) {

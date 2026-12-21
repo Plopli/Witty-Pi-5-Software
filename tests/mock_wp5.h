@@ -12,7 +12,8 @@
 #define MOCK_WP5_MAX_FILES      8
 #define MOCK_WP5_MAX_FILE_SIZE  4000
 #define MOCK_WP5_MAX_NAME_LEN   64
-#define MOCK_WP5_BUF_SIZE       4096
+#define MOCK_WP5_BUF_SIZE       4128
+#define MOCK_WP5_OTA_SLOT_CAP   32768u
 
 typedef struct {
     bool used;
@@ -117,6 +118,27 @@ typedef struct {
     int fault_dl_chunk_index;
     unsigned int fault_dl_remaining;
     bool fault_dl_nack;
+
+    /* Live A/B I2C OTA emulation (0xB065..0xB66B) */
+    bool upload_raw_mode;
+    bool active_dl_is_ota_info;
+    char ota_info_json[256];
+    size_t ota_info_json_len;
+    bool ota_partitioned;
+    int ota_active_slot;
+    bool ota_tbyb_pending;
+    uint32_t ota_slot_size;
+    int ota_state; /* 0=idle, 1=receiving, 2=verified */
+    uint16_t ota_flags;
+    uint32_t ota_image_size;
+    uint16_t ota_total_pages;
+    uint8_t ota_expected_sha256[32];
+    uint8_t ota_page_bitmap[32];
+    uint8_t ota_slot_buf[MOCK_WP5_OTA_SLOT_CAP];
+    int fault_ota_page_index;
+    unsigned int fault_ota_page_remaining;
+    bool fault_ota_page_nack;
+    unsigned int ota_page_faults_triggered;
 } MockWp5;
 
 void mock_wp5_init(MockWp5 *m);
@@ -131,6 +153,8 @@ bool mock_wp5_add_file_in_dir(MockWp5 *m, uint8_t dir, const char *name, const u
 bool mock_wp5_add_ext_file_in_dir(MockWp5 *m, uint8_t dir, const char *name, const uint8_t *data, size_t size, bool active);
 const MockWp5File *mock_wp5_find_file(const MockWp5 *m, const char *name);
 const MockWp5File *mock_wp5_find_file_in_dir(const MockWp5 *m, uint8_t dir, const char *name);
+
+void mock_wp5_ota_simulate_tbyb_rollback(MockWp5 *m);
 
 void mock_wp5_install(MockWp5 *m);
 void mock_wp5_uninstall(void);

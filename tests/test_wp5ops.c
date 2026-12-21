@@ -72,7 +72,7 @@ static void test_status_snapshot(const char *lock_path) {
     m.ext_failover_count = 3;
     m.ext_watchdog_resets = 2;
     assert(wp5_read_status(-1, &snap) == 0);
-    assert(snap.ext_caps == (WP5_CAP_LOG_EXT | WP5_CAP_TRANSFER_EXT | WP5_CAP_TELEMETRY_EXT));
+    assert(snap.ext_caps == (WP5_CAP_LOG_EXT | WP5_CAP_TRANSFER_EXT | WP5_CAP_TELEMETRY_EXT | WP5_CAP_OTA_EXT));
     assert(snap.ext_telemetry_valid);
     assert(snap.rpi_3v3_present && snap.hw_watchdog_reboot && !snap.vin_recoverable && snap.usb_msc_mounted);
     assert(snap.failover_count == 3 && snap.watchdog_resets == 2);
@@ -382,6 +382,100 @@ static void test_resend_and_burst_upload_with_stock_fallback(const char *lock_pa
     mock_wp5_uninstall();
 }
 
+static void build_test_ota_image(uint8_t *buf, size_t size, bool tbyb, uint8_t out_sha[WP5_SHA256_DIGEST_SIZE]) {
+    for (size_t i = 0; i < size; ++i) {
+        buf[i] = (uint8_t)((i * 19u + 0x3Cu) & 0xFFu);
+    }
+    /* Initial SP and reset vector */
+    buf[0] = 0x00; buf[1] = 0x20; buf[2] = 0x08; buf[3] = 0x20;
+    buf[4] = 0x5D; buf[5] = 0x01; buf[6] = 0x00; buf[7] = 0x10;
+    uint16_t bits = tbyb ? 0x9021u : 0x1021u;
+    uint32_t words[5] = {
+        WP5_PICOBIN_BLOCK_MARKER_START,
+        ((uint32_t)bits << 16) | (1u << 8) | WP5_PICOBIN_ITEM_1BS_IMAGE_TYPE,
+        (1u << 8) | WP5_PICOBIN_ITEM_2BS_LAST,
+        0x0002B514u,
+        WP5_PICOBIN_BLOCK_MARKER_END,
+    };
+    memcpy(buf + 0x138u, words, sizeof(words));
+    wp5_sha256_bytes(buf, size, out_sha);
+}
+
+static void test_ota_lifecycle_and_fallbacks(const char *lock_path) {
+    MockWp5 m;
+    mock_wp5_init(&m);
+    m.lock_file_path = lock_path;
+    m.download_chunk_size = 32;
+    mock_wp5_install(&m);
+    set_log_mode(LOG_NONE);
+
+    Wp5OtaInfo info;
+    uint8_t status = ADMIN_STATUS_UNKNOWN;
+    assert(wp5_ota_get_info(-1, &info, &status) == 0);
+    assert(info.partitioned && info.active_slot == 0 && info.target_slot == 1);
+    assert(!info.tbyb_pending && info.slot_size == WP5_OTA_MAX_IMAGE_SIZE);
+    assert(info.product_id == FW_ID_WITTYPI_5 && strcmp(info.ota_state, "idle") == 0);
+
+    const size_t img_size = WP5_OTA_PAGE_SIZE + 1024u;
+    uint8_t img[2 * WP5_OTA_PAGE_SIZE];
+    uint8_t sha[WP5_SHA256_DIGEST_SIZE];
+    build_test_ota_image(img, img_size, true, sha);
+
+    /* Wrong product ID rejected */
+    assert(wp5_ota_begin(-1, FW_ID_WITTYPI_5_MINI, (uint32_t)img_size, sha, true, &status) == -EINVAL);
+    assert(status == ADMIN_STATUS_INVALID_PACKET);
+
+    /* Full lifecycle with injected CRC fault on page 1 (recovers transparently via retry) */
+    assert(wp5_ota_begin(-1, FW_ID_WITTYPI_5, (uint32_t)img_size, sha, true, &status) == 0);
+    assert(wp5_ota_write_page(-1, 0u, img, WP5_OTA_PAGE_SIZE, &status) == 0);
+
+    m.fault_ota_page_index = 1;
+    m.fault_ota_page_remaining = 2;
+    m.ota_page_faults_triggered = 0;
+    assert(wp5_ota_write_page(-1, 1u, img + WP5_OTA_PAGE_SIZE, 1024u, &status) == 0);
+    assert(m.ota_page_faults_triggered == 2);
+
+    assert(wp5_ota_verify(-1, &status) == 0);
+    assert(wp5_ota_apply(-1, &status) == 0);
+
+    /* Slot flipped and TBYB pending */
+    assert(wp5_ota_get_info(-1, &info, &status) == 0);
+    assert(info.active_slot == 1 && info.target_slot == 0 && info.tbyb_pending);
+
+    /* Commit clears TBYB pending */
+    assert(wp5_ota_commit(-1, &status) == 0);
+    assert(wp5_ota_get_info(-1, &info, &status) == 0);
+    assert(info.active_slot == 1 && !info.tbyb_pending);
+
+    /* Abort resets receiving state */
+    assert(wp5_ota_begin(-1, FW_ID_WITTYPI_5, (uint32_t)img_size, sha, true, &status) == 0);
+    assert(wp5_ota_abort(-1, &status) == 0);
+    assert(wp5_ota_get_info(-1, &info, &status) == 0);
+    assert(strcmp(info.ota_state, "idle") == 0);
+
+    /* Pre-OTA firmware (ext_caps=0x07) and stock v1.8 return -ENOTSUP for all 7 ops */
+    const uint8_t legacy_caps[] = {
+        WP5_CAP_LOG_EXT | WP5_CAP_TRANSFER_EXT | WP5_CAP_TELEMETRY_EXT,
+        0x00u,
+    };
+    for (size_t i = 0; i < 2; ++i) {
+        if (legacy_caps[i] == 0x00u) {
+            mock_wp5_set_stock_v18(&m);
+        } else {
+            m.ext_caps = legacy_caps[i];
+        }
+        assert(wp5_ota_get_info(-1, &info, &status) == -ENOTSUP);
+        assert(wp5_ota_begin(-1, FW_ID_WITTYPI_5, (uint32_t)img_size, sha, true, &status) == -ENOTSUP);
+        assert(wp5_ota_write_page(-1, 0u, img, 128u, &status) == -ENOTSUP);
+        assert(wp5_ota_verify(-1, &status) == -ENOTSUP);
+        assert(wp5_ota_apply(-1, &status) == -ENOTSUP);
+        assert(wp5_ota_commit(-1, &status) == -ENOTSUP);
+        assert(wp5_ota_abort(-1, &status) == -ENOTSUP);
+    }
+
+    mock_wp5_uninstall();
+}
+
 int main(void) {
     char lock_path[64];
     make_lock_path(lock_path, sizeof(lock_path));
@@ -391,6 +485,7 @@ int main(void) {
     test_file_and_admin_ops(lock_path);
     test_log_ext_ops(lock_path);
     test_resend_and_burst_upload_with_stock_fallback(lock_path);
+    test_ota_lifecycle_and_fallbacks(lock_path);
 
     unlink(lock_path);
     puts("All wp5ops unit tests passed");

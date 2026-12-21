@@ -588,7 +588,7 @@ static void test_log_ext_rpc_and_stock_v18_fallback(const char *sock_path, const
     assert(wp5rpc_ping(sock_path, &ping_json, &err) == 0);
     Wp5PingResult pr;
     assert(wp5rpc_parse_ping_json(ping_json, &pr));
-    assert(pr.ext_caps == (WP5_CAP_LOG_EXT | WP5_CAP_TRANSFER_EXT | WP5_CAP_TELEMETRY_EXT));
+    assert(pr.ext_caps == (WP5_CAP_LOG_EXT | WP5_CAP_TRANSFER_EXT | WP5_CAP_TELEMETRY_EXT | WP5_CAP_OTA_EXT));
     free(ping_json);
 
     /* Missing ext_caps in an older daemon response defaults to 0 */
@@ -632,7 +632,7 @@ static void test_log_ext_rpc_and_stock_v18_fallback(const char *sock_path, const
     assert(wp5rpc_get_status(sock_path, true, &stat_json, &err) == 0);
     Wp5StatusSnapshot ext_snap;
     assert(wp5rpc_parse_status_ext_json(stat_json, &ext_snap));
-    assert(ext_snap.ext_caps == (WP5_CAP_LOG_EXT | WP5_CAP_TRANSFER_EXT | WP5_CAP_TELEMETRY_EXT));
+    assert(ext_snap.ext_caps == (WP5_CAP_LOG_EXT | WP5_CAP_TRANSFER_EXT | WP5_CAP_TELEMETRY_EXT | WP5_CAP_OTA_EXT));
     assert(ext_snap.ext_telemetry_valid);
     assert(ext_snap.rpi_3v3_present && !ext_snap.hw_watchdog_reboot && ext_snap.vin_recoverable && !ext_snap.usb_msc_mounted);
     assert(ext_snap.failover_count == 7 && ext_snap.watchdog_resets == 1);

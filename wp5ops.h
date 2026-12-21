@@ -7,6 +7,7 @@
 
 #include "wp5dst.h"
 #include "wp5lib.h"
+#include "wp5ota.h"
 
 #define WP5_OPS_MAX_FILENAME        64
 #define WP5_OPS_MAX_UPLOAD_BYTES    4000
@@ -114,5 +115,30 @@ int wp5_delete_schedule(int dev, const char *filename,
                         uint8_t *admin_status_out);
 int wp5_exec_admin_op(int dev, const char *op_name,
                       uint8_t *admin_status_out);
+
+/* Live A/B I2C OTA operations (require WP5_CAP_OTA_EXT; return -ENOTSUP otherwise) */
+typedef struct {
+    bool partitioned;
+    int active_slot;
+    int target_slot;
+    bool tbyb_pending;
+    uint32_t slot_size;
+    uint8_t product_id;
+    char ota_state[16];
+    uint16_t written_pages;
+    uint16_t total_pages;
+    uint8_t ext_caps;
+} Wp5OtaInfo;
+
+int wp5_ota_get_info(int i2c_dev, Wp5OtaInfo *out, uint8_t *admin_status);
+int wp5_ota_begin(int i2c_dev, uint8_t product_id, uint32_t image_size,
+                  const uint8_t sha256[WP5_SHA256_DIGEST_SIZE], bool require_tbyb,
+                  uint8_t *admin_status);
+int wp5_ota_write_page(int i2c_dev, uint16_t page_index,
+                       const uint8_t *data, uint16_t len, uint8_t *admin_status);
+int wp5_ota_verify(int i2c_dev, uint8_t *admin_status);
+int wp5_ota_apply(int i2c_dev, uint8_t *admin_status);
+int wp5_ota_commit(int i2c_dev, uint8_t *admin_status);
+int wp5_ota_abort(int i2c_dev, uint8_t *admin_status);
 
 #endif /* WP5OPS_H */

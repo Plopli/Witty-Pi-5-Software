@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "wp5ops.h"
+#include "wp5proto.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -1200,4 +1201,321 @@ int wp5_exec_admin_op(int dev, const char *op_name, uint8_t *admin_status_out) {
     }
     if (admin_status_out) *admin_status_out = status;
     return map_admin_status_errno(status);
+}
+
+/* --------------------------------------------------------------------------
+ * Live A/B I2C OTA operations (0xB065..0xB66B)
+ * -------------------------------------------------------------------------- */
+
+#define WP5_OTA_BEGIN_MAX_RETRIES     2
+#define WP5_OTA_PAGE_MAX_RETRIES      3
+#define WP5_OTA_VERIFY_TIMEOUT_MS     15000u
+
+static bool json_get_bool_or_int(const char *obj, size_t len, const char *key, bool *out) {
+    const char *v = NULL;
+    size_t vl = 0;
+    if (!wp5_json_obj_get(obj, len, key, &v, &vl)) {
+        return false;
+    }
+    if (wp5_json_parse_bool(v, vl, out)) {
+        return true;
+    }
+    int64_t n = 0;
+    if (wp5_json_parse_int64(v, vl, &n)) {
+        *out = (n != 0);
+        return true;
+    }
+    return false;
+}
+
+int wp5_ota_get_info(int i2c_dev, Wp5OtaInfo *out, uint8_t *admin_status) {
+    if (admin_status) *admin_status = ADMIN_STATUS_UNKNOWN;
+    if (!out) {
+        return -EINVAL;
+    }
+    memset(out, 0, sizeof(*out));
+    out->active_slot = -1;
+    out->target_slot = -1;
+
+    bool need_close = false;
+    int fd = open_if_needed(i2c_dev, &need_close);
+    if (fd < 0) {
+        return -EIO;
+    }
+
+    int lock_fd = lock_file();
+    if (lock_fd < 0) {
+        if (need_close) close_i2c_device(fd);
+        return -EIO;
+    }
+
+    int rc = 0;
+    uint8_t status = ADMIN_STATUS_UNKNOWN;
+    uint8_t caps = 0;
+    uint8_t *json_buf = NULL;
+    size_t json_len = 0;
+
+    rc = wp5_probe_ext_caps(fd, &caps, NULL);
+    if (rc != 0) {
+        goto done;
+    }
+    if ((caps & WP5_CAP_OTA_EXT) == 0u) {
+        rc = -ENOTSUP;
+        goto done;
+    }
+    if (!run_admin_command_wait(I2C_ADMIN_PWD_CMD_OTA_INFO, &status)) {
+        rc = (status == ADMIN_STATUS_BUSY) ? -ETIMEDOUT : -EIO;
+        goto done;
+    }
+    if (status != ADMIN_STATUS_OK) {
+        rc = map_admin_status_errno(status);
+        goto done;
+    }
+
+    rc = download_chunked_stream(fd, caps, &json_buf, &json_len, 4096u, &status);
+    if (rc != 0) {
+        goto done;
+    }
+
+    const char *s = (const char *)json_buf;
+    if (!wp5_json_validate(s, json_len)) {
+        rc = -EIO;
+        goto done;
+    }
+
+    const char *v = NULL;
+    size_t vl = 0;
+    int64_t n = 0;
+
+    if (!json_get_bool_or_int(s, json_len, "partitioned", &out->partitioned) ||
+        !json_get_bool_or_int(s, json_len, "tbyb_pending", &out->tbyb_pending)) {
+        rc = -EIO;
+        goto done;
+    }
+    if (wp5_json_obj_get(s, json_len, "active_slot", &v, &vl) && wp5_json_parse_int64(v, vl, &n)) {
+        out->active_slot = (int)n;
+    }
+    if (wp5_json_obj_get(s, json_len, "target_slot", &v, &vl) && wp5_json_parse_int64(v, vl, &n)) {
+        out->target_slot = (int)n;
+    }
+    if (wp5_json_obj_get(s, json_len, "slot_size", &v, &vl) && wp5_json_parse_int64(v, vl, &n) && n >= 0) {
+        out->slot_size = (uint32_t)n;
+    }
+    if (wp5_json_obj_get(s, json_len, "product_id", &v, &vl) && wp5_json_parse_int64(v, vl, &n) && n >= 0 && n <= 255) {
+        out->product_id = (uint8_t)n;
+    }
+    if (wp5_json_obj_get(s, json_len, "written_pages", &v, &vl) && wp5_json_parse_int64(v, vl, &n) && n >= 0) {
+        out->written_pages = (uint16_t)n;
+    }
+    if (wp5_json_obj_get(s, json_len, "total_pages", &v, &vl) && wp5_json_parse_int64(v, vl, &n) && n >= 0) {
+        out->total_pages = (uint16_t)n;
+    }
+    if (wp5_json_obj_get(s, json_len, "ota_state", &v, &vl)) {
+        char *state_str = NULL;
+        if (wp5_json_parse_string(v, vl, &state_str)) {
+            snprintf(out->ota_state, sizeof(out->ota_state), "%s", state_str);
+            free(state_str);
+        }
+    }
+    if (out->ota_state[0] == '\0') {
+        snprintf(out->ota_state, sizeof(out->ota_state), "idle");
+    }
+    out->ext_caps = caps;
+
+done:
+    free(json_buf);
+    if (rc != 0 && status == ADMIN_STATUS_OK) {
+        status = ADMIN_STATUS_UNKNOWN;
+    }
+    if (admin_status) *admin_status = status;
+    unlock_file(lock_fd);
+    if (need_close) close_i2c_device(fd);
+    return rc;
+}
+
+static int wp5_ota_simple_cmd(int i2c_dev, uint16_t opcode, uint32_t timeout_ms, uint8_t *admin_status) {
+    if (admin_status) *admin_status = ADMIN_STATUS_UNKNOWN;
+
+    bool need_close = false;
+    int fd = open_if_needed(i2c_dev, &need_close);
+    if (fd < 0) {
+        return -EIO;
+    }
+
+    int lock_fd = lock_file();
+    if (lock_fd < 0) {
+        if (need_close) close_i2c_device(fd);
+        return -EIO;
+    }
+
+    int rc = 0;
+    uint8_t status = ADMIN_STATUS_UNKNOWN;
+    uint8_t caps = 0;
+    rc = wp5_probe_ext_caps(fd, &caps, NULL);
+    if (rc != 0) {
+        goto done;
+    }
+    if ((caps & WP5_CAP_OTA_EXT) == 0u) {
+        rc = -ENOTSUP;
+        goto done;
+    }
+    if (!run_admin_command_wait_timeout(opcode, &status, timeout_ms)) {
+        rc = (status == ADMIN_STATUS_BUSY) ? -ETIMEDOUT : -EIO;
+    } else {
+        rc = map_admin_status_errno(status);
+    }
+
+done:
+    if (admin_status) *admin_status = status;
+    unlock_file(lock_fd);
+    if (need_close) close_i2c_device(fd);
+    return rc;
+}
+
+int wp5_ota_begin(int i2c_dev, uint8_t product_id, uint32_t image_size,
+                  const uint8_t sha256[WP5_SHA256_DIGEST_SIZE], bool require_tbyb,
+                  uint8_t *admin_status) {
+    if (admin_status) *admin_status = ADMIN_STATUS_UNKNOWN;
+    if (!sha256) {
+        return -EINVAL;
+    }
+
+    uint8_t frame[WP5_OTA_BEGIN_FRAME_SIZE];
+    uint16_t flags = require_tbyb ? WP5_OTA_FLAG_REQUIRE_TBYB : 0u;
+    wp5_ota_build_begin_frame(frame, product_id, flags, image_size, sha256);
+
+    bool need_close = false;
+    int fd = open_if_needed(i2c_dev, &need_close);
+    if (fd < 0) {
+        return -EIO;
+    }
+
+    int lock_fd = lock_file();
+    if (lock_fd < 0) {
+        if (need_close) close_i2c_device(fd);
+        return -EIO;
+    }
+
+    int rc = 0;
+    uint8_t status = ADMIN_STATUS_UNKNOWN;
+    uint8_t caps = 0;
+    uint8_t burst_max = 0;
+
+    rc = wp5_probe_ext_caps(fd, &caps, &burst_max);
+    if (rc != 0) {
+        goto done;
+    }
+    if ((caps & WP5_CAP_OTA_EXT) == 0u || (caps & WP5_CAP_TRANSFER_EXT) == 0u || burst_max == 0u) {
+        rc = -ENOTSUP;
+        goto done;
+    }
+
+    for (int attempt = 0; attempt <= WP5_OTA_BEGIN_MAX_RETRIES; ++attempt) {
+        status = ADMIN_STATUS_UNKNOWN;
+        if (i2c_reset_firmware_upload_buffer(fd) != 0 ||
+            i2c_write_raw_upload_buffer(fd, burst_max, frame, sizeof(frame)) != 0) {
+            rc = -EIO;
+            continue;
+        }
+        if (!run_admin_command_wait(I2C_ADMIN_PWD_CMD_OTA_BEGIN, &status)) {
+            rc = (status == ADMIN_STATUS_BUSY) ? -ETIMEDOUT : -EIO;
+            if (status == ADMIN_STATUS_BUSY) {
+                break;
+            }
+            continue;
+        }
+        rc = map_admin_status_errno(status);
+        if (rc == 0 || status != ADMIN_STATUS_INVALID_PACKET) {
+            break;
+        }
+    }
+
+done:
+    if (admin_status) *admin_status = status;
+    unlock_file(lock_fd);
+    if (need_close) close_i2c_device(fd);
+    return rc;
+}
+
+int wp5_ota_write_page(int i2c_dev, uint16_t page_index,
+                       const uint8_t *data, uint16_t len, uint8_t *admin_status) {
+    if (admin_status) *admin_status = ADMIN_STATUS_UNKNOWN;
+    if (!data || len == 0u || len > WP5_OTA_PAGE_SIZE) {
+        return -EINVAL;
+    }
+
+    uint8_t frame[WP5_OTA_PAGE_FRAME_MAX_SIZE];
+    size_t frame_len = 0;
+    int brc = wp5_ota_build_page_frame(frame, sizeof(frame), page_index, data, len, &frame_len);
+    if (brc != 0) {
+        return brc;
+    }
+
+    bool need_close = false;
+    int fd = open_if_needed(i2c_dev, &need_close);
+    if (fd < 0) {
+        return -EIO;
+    }
+
+    int lock_fd = lock_file();
+    if (lock_fd < 0) {
+        if (need_close) close_i2c_device(fd);
+        return -EIO;
+    }
+
+    int rc = 0;
+    uint8_t status = ADMIN_STATUS_UNKNOWN;
+    uint8_t caps = 0;
+    uint8_t burst_max = 0;
+
+    rc = wp5_probe_ext_caps(fd, &caps, &burst_max);
+    if (rc != 0) {
+        goto done;
+    }
+    if ((caps & WP5_CAP_OTA_EXT) == 0u || (caps & WP5_CAP_TRANSFER_EXT) == 0u || burst_max == 0u) {
+        rc = -ENOTSUP;
+        goto done;
+    }
+
+    for (int attempt = 0; attempt <= WP5_OTA_PAGE_MAX_RETRIES; ++attempt) {
+        status = ADMIN_STATUS_UNKNOWN;
+        if (i2c_reset_firmware_upload_buffer(fd) != 0 ||
+            i2c_write_raw_upload_buffer(fd, burst_max, frame, frame_len) != 0) {
+            rc = -EIO;
+            continue;
+        }
+        if (!run_admin_command_wait(I2C_ADMIN_PWD_CMD_OTA_WRITE_PAGE, &status)) {
+            rc = (status == ADMIN_STATUS_BUSY) ? -ETIMEDOUT : -EIO;
+            if (status == ADMIN_STATUS_BUSY) {
+                break;
+            }
+            continue;
+        }
+        rc = map_admin_status_errno(status);
+        if (rc == 0 || status != ADMIN_STATUS_INVALID_PACKET) {
+            break;
+        }
+    }
+
+done:
+    if (admin_status) *admin_status = status;
+    unlock_file(lock_fd);
+    if (need_close) close_i2c_device(fd);
+    return rc;
+}
+
+int wp5_ota_verify(int i2c_dev, uint8_t *admin_status) {
+    return wp5_ota_simple_cmd(i2c_dev, I2C_ADMIN_PWD_CMD_OTA_VERIFY, WP5_OTA_VERIFY_TIMEOUT_MS, admin_status);
+}
+
+int wp5_ota_apply(int i2c_dev, uint8_t *admin_status) {
+    return wp5_ota_simple_cmd(i2c_dev, I2C_ADMIN_PWD_CMD_OTA_APPLY, 0u, admin_status);
+}
+
+int wp5_ota_commit(int i2c_dev, uint8_t *admin_status) {
+    return wp5_ota_simple_cmd(i2c_dev, I2C_ADMIN_PWD_CMD_OTA_COMMIT, 0u, admin_status);
+}
+
+int wp5_ota_abort(int i2c_dev, uint8_t *admin_status) {
+    return wp5_ota_simple_cmd(i2c_dev, I2C_ADMIN_PWD_CMD_OTA_ABORT, 0u, admin_status);
 }

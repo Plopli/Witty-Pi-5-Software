@@ -824,9 +824,9 @@ static void test_ext_caps_and_burst_write(const char *lock_path) {
 
     uint8_t caps = 0xFF, bmax = 0xFF;
 
-    /* Extended firmware (0xA5 / 0x07 / 32) */
+    /* Extended firmware (0xA5 / 0x0F / 32) */
     assert(wp5_probe_ext_caps(-1, &caps, &bmax) == 0);
-    assert(caps == (WP5_CAP_LOG_EXT | WP5_CAP_TRANSFER_EXT | WP5_CAP_TELEMETRY_EXT));
+    assert(caps == (WP5_CAP_LOG_EXT | WP5_CAP_TRANSFER_EXT | WP5_CAP_TELEMETRY_EXT | WP5_CAP_OTA_EXT));
     assert(bmax == WP5_UPLOAD_BURST_MAX);
 
     /* Burst max clamped to 32 if firmware reports higher */
