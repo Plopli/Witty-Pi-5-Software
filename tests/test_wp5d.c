@@ -546,6 +546,160 @@ static void test_fw_id_glitch_recovers_and_does_not_rerun_boot_sync(const char *
     mock_wp5_uninstall();
 }
 
+static volatile sig_atomic_t g_test_child_got_sigint = 0;
+
+static void test_child_sigint_handler(int signum) {
+    (void)signum;
+    g_test_child_got_sigint = 1;
+}
+
+static void overwrite_pid_on_sleep(void *ctx, int iter) {
+    const char *pid_path = (const char *)ctx;
+    if (iter == 1) {
+        FILE *fp = fopen(pid_path, "w");
+        assert(fp != NULL);
+        fprintf(fp, "%d", 999999);
+        fclose(fp);
+        raise(SIGTERM);
+    }
+}
+
+/* Verify exiting wp5d does NOT unlink a PID file that has been replaced by
+ * a newer daemon instance. */
+static void test_pid_file_ownership_on_exit(const char *lock_path, const char *pid_path) {
+    unlink(pid_path);
+
+    MockWp5 m;
+    DaemonTestCtx dt = {
+        .on_sleep = overwrite_pid_on_sleep,
+        .sub_ctx = (void *)pid_path,
+    };
+    install_mock_with_tracking(&m, &dt, lock_path);
+    Wp5dConfig cfg = {
+        .pid_file = pid_path,
+        .disable_socket = true,
+        .poll_sleep_fn = test_sleep_fn,
+        .shutdown_fn = test_shutdown_fn,
+        .ctx = &dt,
+        .max_iterations = 5,
+    };
+
+    char *argv[] = {"wp5d"};
+    assert(wp5d_main_impl(1, argv, &cfg) == 0);
+    assert(file_exists(pid_path));
+
+    FILE *fp = fopen(pid_path, "r");
+    assert(fp != NULL);
+    char line[32] = {0};
+    assert(fgets(line, sizeof(line), fp) != NULL);
+    fclose(fp);
+    assert(atoi(line) == 999999);
+
+    unlink(pid_path);
+    mock_wp5_uninstall();
+}
+
+typedef struct {
+    const char *pid_path;
+    pid_t old_pid;
+    bool checked;
+} RestartTestCtx;
+
+static void check_prior_exited_on_sleep(void *ctx, int iter) {
+    RestartTestCtx *r = (RestartTestCtx *)ctx;
+    if (iter == 1) {
+        /* Prior daemon must already have exited before new daemon reaches loop. */
+        assert(kill(r->old_pid, 0) != 0);
+        FILE *fp = fopen(r->pid_path, "r");
+        assert(fp != NULL);
+        char line[32] = {0};
+        assert(fgets(line, sizeof(line), fp) != NULL);
+        fclose(fp);
+        assert((pid_t)atoi(line) == getpid());
+        r->checked = true;
+    }
+}
+
+/* Verify a new wp5d waits for a signalled prior instance to exit before
+ * replacing the PID file (avoiding premature unlink by the old daemon). */
+static void test_daemon_waits_for_prior_instance_on_restart(const char *lock_path, const char *pid_path) {
+    int pfd[2];
+    assert(pipe(pfd) == 0);
+
+    pid_t mid = fork();
+    assert(mid >= 0);
+    if (mid == 0) {
+        close(pfd[0]);
+        pid_t grand = fork();
+        if (grand < 0) {
+            _exit(2);
+        }
+        if (grand == 0) {
+            close(pfd[1]);
+            g_test_child_got_sigint = 0;
+            struct sigaction sa;
+            memset(&sa, 0, sizeof(sa));
+            sa.sa_handler = test_child_sigint_handler;
+            sigemptyset(&sa.sa_mask);
+            sigaction(SIGINT, &sa, NULL);
+
+            /* Wait for SIGINT, simulate ~100 ms shutdown, unlink only if owned. */
+            while (!g_test_child_got_sigint) {
+                pause();
+            }
+            struct timespec ts = { .tv_sec = 0, .tv_nsec = 100000000L };
+            nanosleep(&ts, NULL);
+            remove_pid_file_if_owned(pid_path, getpid());
+            _exit(0);
+        }
+        ssize_t r = write(pfd[1], &grand, sizeof(grand));
+        close(pfd[1]);
+        _exit(r == (ssize_t)sizeof(grand) ? 0 : 3);
+    }
+
+    close(pfd[1]);
+    pid_t old_pid = -1;
+    assert(read(pfd[0], &old_pid, sizeof(old_pid)) == (ssize_t)sizeof(old_pid));
+    close(pfd[0]);
+    int mid_status = 0;
+    assert(waitpid(mid, &mid_status, 0) == mid);
+    assert(WIFEXITED(mid_status) && WEXITSTATUS(mid_status) == 0);
+    assert(old_pid > 0);
+
+    /* Give grandchild a moment to install its SIGINT handler. */
+    struct timespec settle = { .tv_sec = 0, .tv_nsec = 50000000L };
+    nanosleep(&settle, NULL);
+    assert(kill(old_pid, 0) == 0);
+
+    FILE *fp = fopen(pid_path, "w");
+    assert(fp != NULL);
+    fprintf(fp, "%d", (int)old_pid);
+    fclose(fp);
+
+    MockWp5 m;
+    RestartTestCtx rctx = { .pid_path = pid_path, .old_pid = old_pid, .checked = false };
+    DaemonTestCtx dt = {
+        .on_sleep = check_prior_exited_on_sleep,
+        .sub_ctx = &rctx,
+    };
+    install_mock_with_tracking(&m, &dt, lock_path);
+    Wp5dConfig cfg = {
+        .pid_file = pid_path,
+        .disable_socket = true,
+        .poll_sleep_fn = test_sleep_fn,
+        .shutdown_fn = test_shutdown_fn,
+        .ctx = &dt,
+        .max_iterations = 1,
+    };
+
+    char *argv[] = {"wp5d"};
+    assert(wp5d_main_impl(1, argv, &cfg) == 0);
+    assert(rctx.checked);
+    assert(!file_exists(pid_path));
+
+    mock_wp5_uninstall();
+}
+
 int main(void) {
     char lock_path[64];
     char pid_path[64];
@@ -555,6 +709,8 @@ int main(void) {
     test_poweroff_and_reboot_preserve_daemon(lock_path, pid_path);
     test_signal_cleanup(lock_path, pid_path, SIGTERM);
     test_signal_cleanup(lock_path, pid_path, SIGINT);
+    test_pid_file_ownership_on_exit(lock_path, pid_path);
+    test_daemon_waits_for_prior_instance_on_restart(lock_path, pid_path);
     test_boot_rtc_sync_and_fd_reuse(lock_path, pid_path);
     test_shutdown_handshake(lock_path, pid_path);
     test_ntp_boot_drift_and_shutdown_sync(lock_path, pid_path);

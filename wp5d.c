@@ -77,6 +77,29 @@ static void handle_signal(int signum) {
 }
 
 
+/**
+ * Remove the PID file only if it still contains own_pid.
+ */
+static void remove_pid_file_if_owned(const char *pid_file, pid_t own_pid) {
+    if (!pid_file) {
+        return;
+    }
+    FILE *fp = fopen(pid_file, "r");
+    if (fp == NULL) {
+        return;
+    }
+    char line[32];
+    pid_t file_pid = 0;
+    if (fgets(line, sizeof(line), fp) != NULL) {
+        file_pid = (pid_t)atoi(line);
+    }
+    fclose(fp);
+    if (file_pid == own_pid) {
+        unlink(pid_file);
+    }
+}
+
+
 static void default_shutdown(void *ctx) {
     (void)ctx;
     int rc = system(SHUTDOWN_CMD);
@@ -522,6 +545,10 @@ static int wp5d_main_impl(int argc, char *argv[], const Wp5dConfig *cfg) {
                 if (kill(existing_pid, 0) == 0) {
                     if (kill(existing_pid, SIGINT) == 0) {
                         print_log("Sent SIGINT to PID=%d\n", existing_pid);
+                        for (int wait_ms = 0; wait_ms < 2000 && kill(existing_pid, 0) == 0; wait_ms += 50) {
+                            struct timespec ts = { .tv_sec = 0, .tv_nsec = 50000000L };
+                            nanosleep(&ts, NULL);
+                        }
                     } else {
                         print_log("Sending SIGINT failed.\n");
                     }
@@ -580,7 +607,7 @@ static int wp5d_main_impl(int argc, char *argv[], const Wp5dConfig *cfg) {
             print_log("Failed to open API socket %s: %s\n", sock_path, strerror(-src));
             if (g_sig_pipe[0] >= 0) { close(g_sig_pipe[0]); g_sig_pipe[0] = -1; }
             if (g_sig_pipe[1] >= 0) { close(g_sig_pipe[1]); g_sig_pipe[1] = -1; }
-            unlink(pid_file);
+            remove_pid_file_if_owned(pid_file, current_pid);
             return EXIT_FAILURE;
         }
         print_log("Listening on API socket %s (write_group_enabled=%d, gid=%u)\n",
@@ -691,7 +718,7 @@ static int wp5d_main_impl(int argc, char *argv[], const Wp5dConfig *cfg) {
     if (g_sig_pipe[0] >= 0) { close(g_sig_pipe[0]); g_sig_pipe[0] = -1; }
     if (g_sig_pipe[1] >= 0) { close(g_sig_pipe[1]); g_sig_pipe[1] = -1; }
     if (wrote_pid_file) {
-        unlink(pid_file);
+        remove_pid_file_if_owned(pid_file, current_pid);
     }
     return 0;
 }
