@@ -2027,10 +2027,12 @@ bool set_recovery_voltage_threshold(float threshold) {
  * @param status Optional pointer to receive I2C_ADMIN_CONTEXT status
  * @return true if the command was issued and a terminal status was observed, false otherwise
  */
-bool run_admin_command_wait(uint16_t psw_cmd, uint8_t *status) {
+bool run_admin_command_wait_timeout(uint16_t psw_cmd, uint8_t *status, uint32_t timeout_ms) {
     if (status) {
         *status = ADMIN_STATUS_UNKNOWN;
     }
+
+    uint32_t limit_ms = (timeout_ms == 0u) ? (uint32_t)ADMIN_COMMAND_TIMEOUT_MS : timeout_ms;
 
     int i2c_dev = open_i2c_device();
     if (i2c_dev < 0) {
@@ -2044,10 +2046,10 @@ bool run_admin_command_wait(uint16_t psw_cmd, uint8_t *status) {
     }
 
     bool ok = false;
-    int waited_ms = 0;
+    uint32_t waited_ms = 0;
 
     // Wait for any previous command to finish before issuing a new one.
-    while (waited_ms <= ADMIN_COMMAND_TIMEOUT_MS) {
+    while (waited_ms <= limit_ms) {
         int current = i2c_get_impl(i2c_dev, I2C_ADMIN_CONTEXT, false);
         if (current != ADMIN_STATUS_BUSY) {
             break;
@@ -2056,7 +2058,7 @@ bool run_admin_command_wait(uint16_t psw_cmd, uint8_t *status) {
         waited_ms += 10;
     }
 
-    if (waited_ms > ADMIN_COMMAND_TIMEOUT_MS) {
+    if (waited_ms > limit_ms) {
         if (status) {
             *status = ADMIN_STATUS_BUSY;
         }
@@ -2083,7 +2085,7 @@ bool run_admin_command_wait(uint16_t psw_cmd, uint8_t *status) {
     }
 
     waited_ms = 0;
-    while (waited_ms <= ADMIN_COMMAND_TIMEOUT_MS) {
+    while (waited_ms <= limit_ms) {
         int current = i2c_get_impl(i2c_dev, I2C_ADMIN_CONTEXT, false);
 
         if (current >= 0 &&
@@ -2108,6 +2110,10 @@ done:
     unlock_file(lock_fd);
     close_i2c_device(i2c_dev);
     return ok;
+}
+
+bool run_admin_command_wait(uint16_t psw_cmd, uint8_t *status) {
+    return run_admin_command_wait_timeout(psw_cmd, status, (uint32_t)ADMIN_COMMAND_TIMEOUT_MS);
 }
 
 
@@ -2285,6 +2291,68 @@ int i2c_write_upload_burst(int i2c_dev, const uint8_t *data, uint8_t len) {
         wp5_sleep_us(I2C_RETRY_DELAY_US);
     }
 
+    if (need_close) close_i2c_device(i2c_dev);
+    return rc;
+}
+
+int i2c_reset_firmware_upload_buffer(int i2c_dev) {
+    bool need_close = false;
+    if (i2c_dev < 0) {
+        i2c_dev = open_i2c_device();
+        if (i2c_dev < 0) {
+            return -EIO;
+        }
+        need_close = true;
+    }
+
+    int lock_fd = lock_file();
+    if (lock_fd < 0) {
+        if (need_close) close_i2c_device(i2c_dev);
+        return -EIO;
+    }
+
+    bool ok = i2c_set(i2c_dev, I2C_ADMIN_DIR, DIRECTORY_NONE);
+    unlock_file(lock_fd);
+    if (need_close) close_i2c_device(i2c_dev);
+    return ok ? 0 : -EIO;
+}
+
+int i2c_write_raw_upload_buffer(int i2c_dev, uint8_t burst_max, const uint8_t *data, size_t len) {
+    if (data == NULL || len == 0u || len > WP5_OTA_UPLOAD_BUFFER_SIZE || burst_max == 0u) {
+        return -EINVAL;
+    }
+    if (burst_max > WP5_UPLOAD_BURST_MAX) {
+        burst_max = WP5_UPLOAD_BURST_MAX;
+    }
+
+    bool need_close = false;
+    if (i2c_dev < 0) {
+        i2c_dev = open_i2c_device();
+        if (i2c_dev < 0) {
+            return -EIO;
+        }
+        need_close = true;
+    }
+
+    int lock_fd = lock_file();
+    if (lock_fd < 0) {
+        if (need_close) close_i2c_device(i2c_dev);
+        return -EIO;
+    }
+
+    int rc = 0;
+    size_t off = 0u;
+    while (off < len) {
+        size_t rem = len - off;
+        uint8_t chunk = (uint8_t)((rem > burst_max) ? burst_max : rem);
+        rc = i2c_write_upload_burst(i2c_dev, data + off, chunk);
+        if (rc != 0) {
+            break;
+        }
+        off += chunk;
+    }
+
+    unlock_file(lock_fd);
     if (need_close) close_i2c_device(i2c_dev);
     return rc;
 }

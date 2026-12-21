@@ -141,7 +141,9 @@
 #define WP5_CAP_LOG_EXT             0x01u
 #define WP5_CAP_TRANSFER_EXT        0x02u
 #define WP5_CAP_TELEMETRY_EXT       0x04u
+#define WP5_CAP_OTA_EXT             0x08u
 #define WP5_UPLOAD_BURST_MAX        32u
+#define WP5_OTA_UPLOAD_BUFFER_SIZE  4128u
 
 #define WP5_EXT_FLAG_RPI_3V3         0x01u
 #define WP5_EXT_FLAG_HW_WDT_REBOOT   0x02u
@@ -207,6 +209,13 @@
 #define I2C_ADMIN_PWD_CMD_LOG_TAIL                  0xA762
 #define I2C_ADMIN_PWD_CMD_LOG_TRUNCATE              0xA863
 #define I2C_ADMIN_PWD_CMD_DOWNLOAD_RESEND           0xA964
+#define I2C_ADMIN_PWD_CMD_OTA_INFO                  0xB065
+#define I2C_ADMIN_PWD_CMD_OTA_BEGIN                 0xB166
+#define I2C_ADMIN_PWD_CMD_OTA_WRITE_PAGE            0xB267
+#define I2C_ADMIN_PWD_CMD_OTA_VERIFY                0xB368
+#define I2C_ADMIN_PWD_CMD_OTA_APPLY                 0xB469
+#define I2C_ADMIN_PWD_CMD_OTA_COMMIT                0xB56A
+#define I2C_ADMIN_PWD_CMD_OTA_ABORT                 0xB66B
 
 #define ADMIN_STATUS_OK                             0x00
 #define ADMIN_STATUS_FILE_NOT_FOUND                 0x01
@@ -673,6 +682,7 @@ bool set_recovery_voltage_threshold(float threshold);
  * @return true if the command was issued and a terminal status was observed, false otherwise
  */
 bool run_admin_command_wait(uint16_t psw_cmd, uint8_t *status);
+bool run_admin_command_wait_timeout(uint16_t psw_cmd, uint8_t *status, uint32_t timeout_ms);
 
 
 /**
@@ -756,6 +766,17 @@ int wp5_probe_ext_caps(int i2c_dev, uint8_t *caps_out, uint8_t *burst_max_out);
  * Write a length-prefixed burst chunk (1..WP5_UPLOAD_BURST_MAX bytes) to I2C_ADMIN_UPLOAD_BURST (0x4F).
  */
 int i2c_write_upload_burst(int i2c_dev, const uint8_t *data, uint8_t len);
+
+/**
+ * Reset the firmware's upload buffer without aborting any active OTA session.
+ */
+int i2c_reset_firmware_upload_buffer(int i2c_dev);
+
+/**
+ * Stream an arbitrary raw binary buffer (1..WP5_OTA_UPLOAD_BUFFER_SIZE bytes)
+ * via I2C_ADMIN_UPLOAD_BURST (0x4F) in <= burst_max chunks under one outer lock.
+ */
+int i2c_write_raw_upload_buffer(int i2c_dev, uint8_t burst_max, const uint8_t *data, size_t len);
 
 
 /**
