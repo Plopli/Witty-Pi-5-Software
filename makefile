@@ -1,5 +1,5 @@
 CC := gcc
-CFLAGS ?= -std=gnu11 -O2 -Wall -Wextra
+CFLAGS ?= -std=gnu11 -O2 -Wall -Wextra '-ffile-prefix-map=$(CURDIR)=.'
 DPKG ?= dpkg-deb --root-owner-group
 
 WP5LIB_HEADER := wp5lib.h
@@ -10,6 +10,9 @@ VERSION_MINOR := $(shell awk '/^[[:space:]]*#define[[:space:]]+SOFTWARE_VERSION_
 VERSION_PATCH := $(shell awk '/^[[:space:]]*#define[[:space:]]+SOFTWARE_VERSION_PATCH[[:space:]]+/ {print $$NF; exit}' $(WP5LIB_HEADER))
 
 SOFTWARE_VERSION := $(VERSION_MAJOR).$(VERSION_MINOR).$(VERSION_PATCH)
+DEB_VERSION_SUFFIX ?= .plopli1
+DEB_REVISION ?= 1
+DEB_VERSION := $(SOFTWARE_VERSION)$(DEB_VERSION_SUFFIX)-$(DEB_REVISION)
 
 TARGET_MACHINE := $(shell $(CC) -dumpmachine 2>/dev/null)
 ifeq ($(patsubst aarch64%,,$(TARGET_MACHINE)),)
@@ -22,7 +25,7 @@ else
 DEB_ARCH ?= $(shell dpkg --print-architecture)
 endif
 
-DEB_FILE := wp5_$(SOFTWARE_VERSION)-1_$(DEB_ARCH).deb
+DEB_FILE := wp5_$(DEB_VERSION)_$(DEB_ARCH).deb
 
 .PHONY: all clean debpkg test
 
@@ -49,7 +52,7 @@ debpkg: wp5d wp5 wp5ctl
 	chmod 0644 "$$STAGE_DIR/DEBIAN/control" "$$STAGE_DIR/DEBIAN/install" "$$STAGE_DIR/DEBIAN/conffiles" \
 		"$$STAGE_DIR/lib/systemd/system/"*.service \
 		"$$STAGE_DIR/etc/default/wp5d" "$$STAGE_DIR/etc/logrotate.d/wp5d"; \
-	sed -i 's/^Version:.*/Version: $(SOFTWARE_VERSION)/' "$$STAGE_DIR/DEBIAN/control"; \
+	sed -i 's/^Version:.*/Version: $(DEB_VERSION)/' "$$STAGE_DIR/DEBIAN/control"; \
 	sed -i 's/^Architecture:.*/Architecture: $(DEB_ARCH)/' "$$STAGE_DIR/DEBIAN/control"; \
 	size_kb=$$(du -sk "$$STAGE_DIR/usr" "$$STAGE_DIR/lib" "$$STAGE_DIR/etc" | awk '{sum += $$1} END {print sum + 0}'); \
 	if grep -q '^Installed-Size:' "$$STAGE_DIR/DEBIAN/control"; then \
